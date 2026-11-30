@@ -112,6 +112,7 @@ type hostKeyCache struct {
 
 // Create profile to match banner and Server Version
 type serverProfile struct {
+	Name          string // stable identifier, e.g. "ubuntu-24.04": FORCE_SSH_PROFILE value and server_name in the log
 	ServerVersion string
 	LoginBanner   string
 	HostKeyType   string // "rsa" or "ed25519"
@@ -281,6 +282,7 @@ func handleTelnetConnection(conn net.Conn) {
 	fields["duser"] = loggableText(username)
 	fields["password"] = loggedPassword
 	fields["protocol"] = "telnet"
+	fields["server_name"] = profile.Name
 
 	// Port-scan probes (HTTP/HTTPS requests, empty credentials) are not password attempts: they are
 	// neither counted in the statistics nor reported to the abuse backends. Remove trash from the logs.
@@ -673,244 +675,231 @@ func generateDeterministicRSAKey(r io.Reader, bits int) (*rsa.PrivateKey, error)
 	}
 }
 
+// The algorithm lists below are the OpenSSH defaults (in OpenSSH's own order) reduced to what golang.org/x/crypto/ssh implements, because a client compares the order and content of these lists with the real software (HASSH). Not possible to copy: umac-* MACs, hmac-sha1-etm, diffie-hellman-group18-sha512, sntrup761x25519, zlib@openssh.com. x/crypto also adds kex-strict-s-v00@openssh.com itself. TestServerProfiles_AlgorithmsAreImplemented and TestServerProfiles_AdvertisedOnTheWire keep these lists honest.
+// Can be checked with:
+//
+//	nmap --script ssh2-enum-algos <IP> -p 22
+var (
+	// Same for every OpenSSH from 7.4 to 9.6.
+	opensshCiphers = []string{
+		"chacha20-poly1305@openssh.com",
+		"aes128-ctr",
+		"aes192-ctr",
+		"aes256-ctr",
+		"aes128-gcm@openssh.com",
+		"aes256-gcm@openssh.com",
+	}
+	opensshMacs = []string{
+		// "umac-64-etm@openssh.com", //is not implemented by x/crypto/ssh
+		// "umac-128-etm@openssh.com", //is not implemented by x/crypto/ssh
+		"hmac-sha2-256-etm@openssh.com",
+		"hmac-sha2-512-etm@openssh.com",
+		// "hmac-sha1-etm@openssh.com", //is not implemented by x/crypto/ssh
+		// "umac-64@openssh.com", //is not implemented by x/crypto/ssh
+		// "umac-128@openssh.com", //is not implemented by x/crypto/ssh
+		"hmac-sha2-256",
+		"hmac-sha2-512",
+		"hmac-sha1",
+	}
+
+	// OpenSSH 8.0 and later no longer offer diffie-hellman-group14-sha1 by default.
+	opensshKex = []string{
+		"curve25519-sha256",
+		"curve25519-sha256@libssh.org",
+		"ecdh-sha2-nistp256",
+		"ecdh-sha2-nistp384",
+		"ecdh-sha2-nistp521",
+		"diffie-hellman-group-exchange-sha256",
+		"diffie-hellman-group16-sha512",
+		// "diffie-hellman-group18-sha512", //is not implemented by x/crypto/ssh
+		"diffie-hellman-group14-sha256",
+	}
+	opensshLegacyKex = append(append([]string{}, opensshKex...), "diffie-hellman-group14-sha1")
+
+	// RHEL crypto-policy lists
+	rhelCiphers = []string{
+		"aes256-gcm@openssh.com",
+		"chacha20-poly1305@openssh.com",
+		"aes256-ctr",
+		"aes128-gcm@openssh.com",
+		"aes128-ctr",
+	}
+	rhelMacs = []string{
+		"hmac-sha2-256-etm@openssh.com",
+		// "hmac-sha1-etm@openssh.com", //is not implemented by x/crypto/ssh
+		// "umac-128-etm@openssh.com", //is not implemented by x/crypto/ssh
+		"hmac-sha2-512-etm@openssh.com",
+		"hmac-sha2-256",
+		"hmac-sha1",
+		// "umac-128@openssh.com", //is not implemented by x/crypto/ssh
+		"hmac-sha2-512",
+	}
+)
+
+// serverProfiles are the fake hosts. Name is the stable identifier: it is what FORCE_SSH_PROFILE selects and what is logged as server_name. Keep names unique and never rename one: they end up in people's logs and configs.
 var serverProfiles = []serverProfile{
 	{
+		// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_7.4
+		Name:          "centos-7",
 		ServerVersion: "SSH-2.0-OpenSSH_7.4",
 		LoginBanner:   "CentOS Linux 7 (Core)\n\nAll connections are monitored.\n",
 		HostKeyType:   "rsa",
-
 		Kex: []string{
-			"curve25519-sha256@libssh.org",
 			"curve25519-sha256",
+			"curve25519-sha256@libssh.org",
+			"ecdh-sha2-nistp256",
+			"ecdh-sha2-nistp384",
+			"ecdh-sha2-nistp521",
+			"diffie-hellman-group-exchange-sha256",
+			"diffie-hellman-group16-sha512",
+			// "diffie-hellman-group18-sha512", //is not implemented by x/crypto/ssh
+			"diffie-hellman-group-exchange-sha1",
 			"diffie-hellman-group14-sha256",
 			"diffie-hellman-group14-sha1",
+			"diffie-hellman-group1-sha1",
 		},
-
-		Ciphers: []string{
-			"aes128-ctr",
-			"aes192-ctr",
-			"aes256-ctr",
-			"aes128-gcm@openssh.com",
-			"aes256-gcm@openssh.com",
-			"chacha20-poly1305@openssh.com",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Ciphers: append(append([]string{}, opensshCiphers...), "aes128-cbc",
+			// "aes192-cbc", //is not implemented by x/crypto/ssh
+			// "aes256-cbc", //is not implemented by x/crypto/ssh
+			// "blowfish-cbc", //is not implemented by x/crypto/ssh
+			// "cast128-cbc", //is not implemented by x/crypto/ssh
+			"3des-cbc"),
+		Macs: opensshMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_7.9p1
 	{
+		Name:          "debian-10",
 		ServerVersion: "SSH-2.0-OpenSSH_7.9p1 Debian-10",
 		LoginBanner:   "Debian GNU/Linux 10\n\nAuthorized users only.\n",
 		HostKeyType:   "rsa",
-
-		Kex: []string{
-			"curve25519-sha256",
-			"curve25519-sha256@libssh.org",
-			"diffie-hellman-group16-sha512",
-			"diffie-hellman-group14-sha256",
-		},
-
-		Ciphers: []string{
-			"chacha20-poly1305@openssh.com",
-			"aes128-gcm@openssh.com",
-			"aes256-gcm@openssh.com",
-			"aes128-ctr",
-			"aes192-ctr",
-			"aes256-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Kex:           opensshLegacyKex,
+		Ciphers:       opensshCiphers,
+		Macs:          opensshMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_8.2p1
 	{
+		Name:          "ubuntu-20.04",
 		ServerVersion: "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5",
 		LoginBanner:   "Ubuntu 20.04.6 LTS\n\nUnauthorized access prohibited.\n",
 		HostKeyType:   "ed25519",
-
-		Kex: []string{
-			"curve25519-sha256",
-			"curve25519-sha256@libssh.org",
-			"diffie-hellman-group16-sha512",
-			"diffie-hellman-group14-sha256",
-		},
-
-		Ciphers: []string{
-			"chacha20-poly1305@openssh.com",
-			"aes128-gcm@openssh.com",
-			"aes256-gcm@openssh.com",
-			"aes128-ctr",
-			"aes192-ctr",
-			"aes256-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Kex:           opensshKex,
+		Ciphers:       opensshCiphers,
+		Macs:          opensshMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_9.6
 	{
+		Name:          "ubuntu-24.04",
 		ServerVersion: "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.14",
 		LoginBanner:   "Ubuntu 24.04.1 LTS\n\nUnauthorized access prohibited.\n",
 		HostKeyType:   "ed25519",
-
-		Kex: []string{
-			"curve25519-sha256",
-			"curve25519-sha256@libssh.org",
-			"diffie-hellman-group16-sha512",
-		},
-
-		Ciphers: []string{
-			"chacha20-poly1305@openssh.com",
-			"aes256-gcm@openssh.com",
-			"aes128-gcm@openssh.com",
-			"aes256-ctr",
-			"aes128-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256-etm@openssh.com",
-		},
+		Kex:           opensshKex,
+		Ciphers:       rhelCiphers,
+		Macs:          rhelMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_8.4p1
 	{
-		ServerVersion: "SSH-2.0-OpenSSH_8.4",
+		Name:          "debian-11",
+		ServerVersion: "SSH-2.0-OpenSSH_8.4p1 Debian-5+deb11u3",
 		LoginBanner:   "Debian GNU/Linux 11\n\nAuthorized users only.\n",
 		HostKeyType:   "ed25519",
-
-		Kex: []string{
-			"curve25519-sha256",
-			"curve25519-sha256@libssh.org",
-			"diffie-hellman-group16-sha512",
-			"diffie-hellman-group14-sha256",
-		},
-
-		Ciphers: []string{
-			"chacha20-poly1305@openssh.com",
-			"aes128-gcm@openssh.com",
-			"aes256-gcm@openssh.com",
-			"aes128-ctr",
-			"aes256-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Kex:           opensshKex,
+		Ciphers:       opensshCiphers,
+		Macs:          opensshMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_8.7
 	{
+		// RHEL family: the system-wide crypto policy replaces the OpenSSH defaults with a shorter list.
+		Name:          "almalinux-9",
 		ServerVersion: "SSH-2.0-OpenSSH_8.7",
 		LoginBanner:   "AlmaLinux 9.4 (Seafoam Ocelot)\n\nAuthorized users only. All activity may be monitored and reported.\n",
 		HostKeyType:   "ed25519",
-
 		Kex: []string{
 			"curve25519-sha256",
 			"curve25519-sha256@libssh.org",
 			"ecdh-sha2-nistp256",
 			"ecdh-sha2-nistp384",
 			"ecdh-sha2-nistp521",
-			"diffie-hellman-group16-sha512",
+			"diffie-hellman-group-exchange-sha256",
 			"diffie-hellman-group14-sha256",
+			"diffie-hellman-group16-sha512",
+			// "diffie-hellman-group18-sha512", //is not implemented by x/crypto/ssh
 		},
-
-		Ciphers: []string{
-			"aes256-gcm@openssh.com",
-			"chacha20-poly1305@openssh.com",
-			"aes256-ctr",
-			"aes128-gcm@openssh.com",
-			"aes128-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Ciphers: rhelCiphers,
+		Macs:    rhelMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-OpenSSH_9.6
 	{
+		Name:          "alpine",
 		ServerVersion: "SSH-2.0-OpenSSH_9.6",
 		LoginBanner:   "Welcome to Alpine!\n\nUnauthorized access is prohibited.\n",
 		HostKeyType:   "ed25519",
-
-		Kex: []string{
-			"curve25519-sha256",
-			"curve25519-sha256@libssh.org",
-			"ecdh-sha2-nistp256",
-			"ecdh-sha2-nistp384",
-			"ecdh-sha2-nistp521",
-			"diffie-hellman-group16-sha512",
-			"diffie-hellman-group14-sha256",
-		},
-
-		Ciphers: []string{
-			"chacha20-poly1305@openssh.com",
-			"aes256-gcm@openssh.com",
-			"aes128-gcm@openssh.com",
-			"aes256-ctr",
-			"aes192-ctr",
-			"aes128-ctr",
-		},
-
-		Macs: []string{
-			"hmac-sha2-256-etm@openssh.com",
-			"hmac-sha2-512-etm@openssh.com",
-			"hmac-sha2-256",
-			"hmac-sha2-512",
-		},
+		Kex:           opensshKex,
+		Ciphers:       rhelCiphers,
+		Macs:          rhelMacs,
 	},
 
+	// https://www.shodan.io/search?query=port%3A22+SSH-2.0-dropbear_2019.78
 	{
+		// Dropbear only partly matches: kexguess2@matt.ucc.asn.au cannot be offered.
+		Name:          "dropbear",
 		ServerVersion: "SSH-2.0-dropbear_2019.78",
 		LoginBanner:   "Welcome to Dropbear SSH Server\n\nUnauthorized access is prohibited.\n",
 		HostKeyType:   "rsa",
-
 		Kex: []string{
 			"curve25519-sha256",
+			"curve25519-sha256@libssh.org",
+			"ecdh-sha2-nistp521",
+			"ecdh-sha2-nistp384",
+			"ecdh-sha2-nistp256",
 			"diffie-hellman-group14-sha256",
 			"diffie-hellman-group14-sha1",
+			// "kexguess2@matt.ucc.asn.au", //is not implemented by x/crypto/ssh
 		},
-
 		Ciphers: []string{
 			"aes128-ctr",
 			"aes256-ctr",
 			"aes128-cbc",
+			// "aes256-cbc", //is not implemented by x/crypto/ssh
+			// "3des-ctr", //is not implemented by x/crypto/ssh
 			"3des-cbc",
 		},
-
 		Macs: []string{
+			// "hmac-sha1-96",
 			"hmac-sha2-256",
 			"hmac-sha1",
 		},
 	},
 }
 
+// profileNames lists the names FORCE_SSH_PROFILE accepts.
+func profileNames() []string {
+	names := make([]string, len(serverProfiles))
+	for i, p := range serverProfiles {
+		names[i] = p.Name
+	}
+	return names
+}
+
+var warnUnknownProfileOnce sync.Once
+
 func getServerProfile(host string) serverProfile {
-	// Allow forcing a specific profile for testing
+	// Allow forcing a specific profile, by its name (see serverProfiles), for testing
 	if forceProfile := os.Getenv("FORCE_SSH_PROFILE"); forceProfile != "" {
 		for i, profile := range serverProfiles {
-			if strings.Contains(profile.ServerVersion, forceProfile) {
-				logrus.WithField("forced_profile", profile.ServerVersion).Warn("FORCE_SSH_PROFILE active")
+			if strings.EqualFold(profile.Name, strings.TrimSpace(forceProfile)) {
+				logrus.WithField("forced_profile", profile.Name).Warn("FORCE_SSH_PROFILE active")
 				return serverProfiles[i]
 			}
 		}
+		warnUnknownProfileOnce.Do(func() {
+			logrus.WithFields(logrus.Fields{"value": forceProfile, "known": profileNames()}).Warn("FORCE_SSH_PROFILE matches no profile, ignored")
+		})
 	}
 	// Create a deterministic seed from "profile:" plus host, computes an HMAC-SHA256 and interprets its first eight bytes as an int64.
 	// Index selects the profile at that position in the slice’s declared order.
@@ -960,6 +949,7 @@ func makeSSHConfig(conn net.Conn) (ssh.ServerConfig, error) {
 				WithFields(logrus.Fields{
 					"password":        loggedPassword,
 					"server_key_type": actualHostKeyType,
+					"server_name":     profile.Name,
 				}).Log(attemptLogLevel(ip), "Request with password")
 
 			// Abuse reporting. Binary blobs (exploit/fuzzing payloads in the user or password field) are logged and counted, but not reported: they are not credentials. Text is escaped like in the log.
@@ -990,6 +980,7 @@ func makeSSHConfig(conn net.Conn) (ssh.ServerConfig, error) {
 					"keytype":         key.Type(),
 					"fingerprint":     ssh.FingerprintSHA256(key),
 					"server_key_type": actualHostKeyType,
+					"server_name":     profile.Name,
 				}).Log(attemptLogLevel(ip), "Request with key")
 
 			// AbuseIPDB reporting.
