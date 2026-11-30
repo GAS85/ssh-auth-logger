@@ -38,7 +38,7 @@ var (
 )
 
 // abuseMinimumAttempts is how many failed attempts an IP must have made, without ever having been reported, to be reported when its state expires (ABUSE_STATE_EXPIRY). This catches scanners that stop before ABUSE_REPORT_ATTEMPTS is reached, but not a one-off mistake such as a mistyped address. If ABUSE_REPORT_ATTEMPTS is lower, that lower value is used.
-const abuseMinimumAttempts = 3
+const abuseMinimumAttempts = 2
 
 // maxCredsPerWindow bounds how many distinct credential pairs are remembered per IP and backend between two reports, so a noisy attacker cannot grow memory without limit.
 const maxCredsPerWindow = 100
