@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -158,7 +161,11 @@ func TestServerProfiles_AllValid(t *testing.T) {
 	}
 
 	for i, p := range serverProfiles {
-		t.Run(fmt.Sprintf("profile-%d-%s", i, p.ServerVersion), func(t *testing.T) {
+		t.Run(fmt.Sprintf("profile-%d-%s", i, p.Name), func(t *testing.T) {
+			if p.Name == "" {
+				t.Error("Name must not be empty")
+			}
+
 			if p.ServerVersion == "" {
 				t.Error("ServerVersion must not be empty")
 			}
@@ -1201,38 +1208,39 @@ func TestTelnet_BannerReplacement(t *testing.T) {
 	}
 }
 
-// TestGetServerProfile_ForceProfile tests the FORCE_SSH_PROFILE environment variable
+// TestGetServerProfile_ForceProfile tests the FORCE_SSH_PROFILE environment variable: it selects a profile by Name.
 func TestGetServerProfile_ForceProfile(t *testing.T) {
-	// Save original environment
-	originalForceProfile := os.Getenv("FORCE_SSH_PROFILE")
-	defer func() {
-		if originalForceProfile == "" {
-			os.Unsetenv("FORCE_SSH_PROFILE")
-		} else {
-			os.Setenv("FORCE_SSH_PROFILE", originalForceProfile)
+	for _, want := range serverProfiles {
+		t.Run(want.Name, func(t *testing.T) {
+			t.Setenv("FORCE_SSH_PROFILE", want.Name)
+			if got := getServerProfile("any-host"); got.Name != want.Name {
+				t.Errorf("forced %q, got profile %q", want.Name, got.Name)
+			}
+		})
+	}
+
+	t.Run("case and surrounding spaces do not matter", func(t *testing.T) {
+		t.Setenv("FORCE_SSH_PROFILE", "  Ubuntu-24.04 ")
+		if got := getServerProfile("any-host"); got.Name != "ubuntu-24.04" {
+			t.Errorf("got %q, want ubuntu-24.04", got.Name)
 		}
-	}()
+	})
 
-	// Test forcing a specific profile
-	os.Setenv("FORCE_SSH_PROFILE", "dropbear")
-	profile := getServerProfile("any-host")
-	if !strings.Contains(profile.ServerVersion, "dropbear") {
-		t.Errorf("Expected dropbear profile, got %s", profile.ServerVersion)
-	}
+	t.Run("a server version no longer selects a profile", func(t *testing.T) {
+		want := getServerProfile("any-host")
+		t.Setenv("FORCE_SSH_PROFILE", "OpenSSH_7.4")
+		if got := getServerProfile("any-host"); got.Name != want.Name {
+			t.Errorf("OpenSSH_7.4 is not a name and must be ignored, got %q instead of the normal %q", got.Name, want.Name)
+		}
+	})
 
-	// Test forcing with partial match
-	os.Setenv("FORCE_SSH_PROFILE", "OpenSSH_7.4")
-	profile = getServerProfile("any-host")
-	if !strings.Contains(profile.ServerVersion, "OpenSSH_7.4") {
-		t.Errorf("Expected OpenSSH_7.4 profile, got %s", profile.ServerVersion)
-	}
-
-	// Test forcing non-existent profile (should use normal selection)
-	os.Setenv("FORCE_SSH_PROFILE", "nonexistent")
-	profile = getServerProfile("any-host")
-	if profile.ServerVersion == "" {
-		t.Error("Should still return a valid profile when force profile doesn't exist")
-	}
+	t.Run("unknown name falls back to the normal selection", func(t *testing.T) {
+		want := getServerProfile("any-host")
+		t.Setenv("FORCE_SSH_PROFILE", "nonexistent")
+		if got := getServerProfile("any-host"); got.Name != want.Name || got.ServerVersion == "" {
+			t.Errorf("got %q, want the normal profile %q", got.Name, want.Name)
+		}
+	})
 }
 
 // TestHandleConnection_SimulatedDrop tests the random disconnect behavior
@@ -1288,7 +1296,7 @@ func TestHandleTelnetConnection_BannerReplacement_Detailed(t *testing.T) {
 	// Force a specific profile with a banner
 	originalForceProfile := os.Getenv("FORCE_SSH_PROFILE")
 	defer os.Setenv("FORCE_SSH_PROFILE", originalForceProfile)
-	os.Setenv("FORCE_SSH_PROFILE", "OpenSSH_7.4")
+	os.Setenv("FORCE_SSH_PROFILE", "centos-7")
 
 	hook := &logHook{}
 	logrus.AddHook(hook)
@@ -2553,4 +2561,200 @@ func TestSSH_BinaryUsernameIsCountedButNotReported(t *testing.T) {
 		t.Fatalf("binary username must not be reported: %+v", r)
 	case <-time.After(200 * time.Millisecond):
 	}
+}
+
+// ── Server profile names and algorithms ──────────────────────────────────────
+
+func TestServerProfiles_NamesAreUniqueAndUsable(t *testing.T) {
+	seen := map[string]bool{}
+	for _, p := range serverProfiles {
+		if p.Name == "" || p.Name != strings.ToLower(strings.TrimSpace(p.Name)) || strings.ContainsAny(p.Name, " \t,;") {
+			t.Errorf("profile name %q must be non-empty, lower case and free of spaces and separators", p.Name)
+		}
+		if seen[p.Name] {
+			t.Errorf("duplicate profile name %q", p.Name)
+		}
+		seen[p.Name] = true
+	}
+	// These end up in users' configs and logs. Renaming one is a breaking change.
+	for _, name := range []string{"centos-7", "debian-10", "debian-11", "ubuntu-20.04", "ubuntu-24.04", "almalinux-9", "alpine", "dropbear"} {
+		if !seen[name] {
+			t.Errorf("profile %q is missing", name)
+		}
+	}
+}
+
+// TestServerProfiles_AlgorithmsAreImplemented: every algorithm a profile lists must be implemented by x/crypto/ssh (otherwise it would be advertised but could never be negotiated, or silently dropped), and no list may repeat an entry.
+func TestServerProfiles_AlgorithmsAreImplemented(t *testing.T) {
+	sup, insec := ssh.SupportedAlgorithms(), ssh.InsecureAlgorithms()
+	known := func(lists ...[]string) map[string]bool {
+		m := map[string]bool{}
+		for _, l := range lists {
+			for _, a := range l {
+				m[a] = true
+			}
+		}
+		return m
+	}
+	kex := known(sup.KeyExchanges, insec.KeyExchanges)
+	kex["curve25519-sha256@libssh.org"] = true // pre-RFC name of curve25519-sha256, accepted as an alias
+	ciphers := known(sup.Ciphers, insec.Ciphers)
+	macs := known(sup.MACs, insec.MACs)
+
+	check := func(t *testing.T, kind string, list []string, ok map[string]bool) {
+		t.Helper()
+		seen := map[string]bool{}
+		for _, a := range list {
+			if !ok[a] {
+				t.Errorf("%s %q is not implemented by x/crypto/ssh", kind, a)
+			}
+			if seen[a] {
+				t.Errorf("%s %q is listed twice", kind, a)
+			}
+			seen[a] = true
+		}
+	}
+	for _, p := range serverProfiles {
+		t.Run(p.Name, func(t *testing.T) {
+			check(t, "kex", p.Kex, kex)
+			check(t, "cipher", p.Ciphers, ciphers)
+			check(t, "mac", p.Macs, macs)
+		})
+	}
+}
+
+// readKexInit connects to addr, sends a client version line and returns the server's version line and the name-lists of its SSH_MSG_KEXINIT: kex, host key, enc c2s/s2c, mac c2s/s2c, compression c2s/s2c.
+func readKexInit(t *testing.T, addr string) (version string, lists map[string][]string) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(30 * time.Second)) // the first connection of a profile may generate an RSA host key
+	if _, err := c.Write([]byte("SSH-2.0-probe\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(c)
+	line, err := r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading version line: %v", err)
+	}
+	hdr := make([]byte, 5) // uint32 packet length, byte padding length
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		t.Fatalf("reading KEXINIT header: %v", err)
+	}
+	n := binary.BigEndian.Uint32(hdr[:4])
+	if n < 2 || n > 1<<16 {
+		t.Fatalf("implausible KEXINIT length %d", n)
+	}
+	body := make([]byte, n-1)
+	if _, err := io.ReadFull(r, body); err != nil {
+		t.Fatalf("reading KEXINIT: %v", err)
+	}
+	if body[0] != 20 {
+		t.Fatalf("first packet is message %d, want 20 (KEXINIT)", body[0])
+	}
+	pos := 1 + 16 // message type, cookie
+	lists = map[string][]string{}
+	for _, name := range []string{"kex", "hostkey", "enc_c2s", "enc_s2c", "mac_c2s", "mac_s2c", "comp_c2s", "comp_s2c"} {
+		if pos+4 > len(body) {
+			t.Fatalf("KEXINIT truncated before %s", name)
+		}
+		l := int(binary.BigEndian.Uint32(body[pos:]))
+		pos += 4
+		if pos+l > len(body) {
+			t.Fatalf("KEXINIT list %s overruns the packet", name)
+		}
+		if l > 0 {
+			lists[name] = strings.Split(string(body[pos:pos+l]), ",")
+		}
+		pos += l
+	}
+	return strings.TrimSpace(line), lists
+}
+
+// TestServerProfiles_AdvertisedOnTheWire starts the honeypot with every profile and checks what a client really receives: the profile's version string and exactly its algorithm lists. The only extras allowed are the protocol markers x/crypto adds itself.
+func TestServerProfiles_AdvertisedOnTheWire(t *testing.T) {
+	addr := startSSHServer(t)
+	markers := map[string]bool{"kex-strict-s-v00@openssh.com": true, "ext-info-s": true}
+
+	for _, p := range serverProfiles {
+		t.Run(p.Name, func(t *testing.T) {
+			t.Setenv("FORCE_SSH_PROFILE", p.Name)
+			version, got := readKexInit(t, addr)
+
+			if version != p.ServerVersion {
+				t.Errorf("version line %q, want %q", version, p.ServerVersion)
+			}
+			var kex []string
+			for _, k := range got["kex"] {
+				if !markers[k] {
+					kex = append(kex, k)
+				}
+			}
+			for name, want := range map[string][]string{
+				"kex": p.Kex, "enc_c2s": p.Ciphers, "enc_s2c": p.Ciphers, "mac_c2s": p.Macs, "mac_s2c": p.Macs,
+			} {
+				have := got[name]
+				if name == "kex" {
+					have = kex
+				}
+				if !slices.Equal(have, want) {
+					t.Errorf("%s on the wire:\n  got  %v\n  want %v", name, have, want)
+				}
+			}
+		})
+	}
+}
+
+// ── server_name in the log ───────────────────────────────────────────────────
+
+func TestSSH_LogsServerName(t *testing.T) {
+	t.Setenv("FORCE_SSH_PROFILE", "alpine")
+	hook := &logHook{}
+	logrus.AddHook(hook)
+	defer func() { logrus.StandardLogger().ReplaceHooks(logrus.LevelHooks{}) }()
+
+	signer, err := getHostKeySigner("server-name-client", "ed25519")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := startSSHServer(t)
+	dialSSH(addr, sshClientCfg("root", ssh.Password("x")))
+	dialSSH(addr, sshClientCfg("root", ssh.PublicKeys(signer)))
+	time.Sleep(200 * time.Millisecond)
+
+	got := map[string]bool{}
+	for _, e := range hook.Entries {
+		if e.Message == "Request with password" || e.Message == "Request with key" {
+			if e.Data["server_name"] != "alpine" {
+				t.Errorf("%q: server_name = %v, want alpine", e.Message, e.Data["server_name"])
+			}
+			got[e.Message] = true
+		}
+	}
+	if !got["Request with password"] || !got["Request with key"] {
+		t.Errorf("expected a password and a key entry, saw %v", got)
+	}
+}
+
+func TestTelnet_LogsServerName(t *testing.T) {
+	t.Setenv("FORCE_SSH_PROFILE", "dropbear")
+	hook := &logHook{}
+	logrus.AddHook(hook)
+	defer func() { logrus.StandardLogger().ReplaceHooks(logrus.LevelHooks{}) }()
+
+	addr := startTelnetServer(t)
+	doTelnetLogin(t, addr, "admin", "admin")
+
+	for _, e := range hook.Entries {
+		if e.Message == "Telnet login attempt" {
+			if e.Data["server_name"] != "dropbear" {
+				t.Errorf("server_name = %v, want dropbear", e.Data["server_name"])
+			}
+			return
+		}
+	}
+	t.Error("no telnet login attempt was logged")
 }

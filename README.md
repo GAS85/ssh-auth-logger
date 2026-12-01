@@ -182,7 +182,7 @@ services:
       #- SSHD_PROFILE_SCOPE=host               # Can be 'remote_ip' (each remote IP gets its own profile, simulating per-attacker behavior.), or anything else for 'host' (the same local host always gets the same profile, e.g. binding to 0.0.0.0:22 will always select the same Profile).
       #- SSHD_SEND_BANNER=false                # Send SSH Login Banner before Password prompt
       #- SSHD_LOG_CLEAR_PASSWORD=true          # Log Passwords as clear text or Base64 coded
-      #- FORCE_SSH_PROFILE=dropbear            # Force profile to use, please refer to "serverProfiles" in main.go. Possible values: dropbear, OpenSSH_7.4, OpenSSH_7.9, OpenSSH_8.2, OpenSSH_8.4, OpenSSH_9.6. THERE IS NO DEFAULT VALUE FOR IT, it is not set --> all Profiles are used.
+      #- FORCE_SSH_PROFILE=dropbear            # Force profile to use, please refer to "serverProfiles.Name" in main.go. Possible values: alpine, almalinux-9, centos-7, debian-10, debian-11, dropbear, ubuntu-24.04, ubuntu-20.04. THERE IS NO DEFAULT VALUE FOR IT, it is not set --> all Profiles are used.
       #- SSHD_HOST_KEY_CACHE_TTL="24h"         # Host key cache TTL to reduce CPU load by key generation from the same host. Default 24h.
       #- SSHD_HOST_KEY_CACHE_CLEANUP="1h"      # Cache cleanup interval. Default 1h.
 
