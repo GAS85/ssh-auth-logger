@@ -837,7 +837,7 @@ var serverProfiles = []serverProfile{
 	{
 		Name:          "alpine",
 		ServerVersion: "SSH-2.0-OpenSSH_9.6",
-		LoginBanner:   "Welcome to Alpine!\n\nUnauthorized access is prohibited.\n",
+		LoginBanner:   "Welcome to Alpine 3.19!\n\nUnauthorized access is prohibited.\n",
 		HostKeyType:   "ed25519",
 		Kex:           opensshKex,
 		Ciphers:       rhelCiphers,
