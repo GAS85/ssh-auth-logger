@@ -541,7 +541,7 @@ func TestNewOTXFromEnv_Defaults(t *testing.T) {
 		b.role != "bruteforce" || b.pulseName != otxDefaultPulseName {
 		t.Errorf("defaults = %+v", b)
 	}
-	if strings.Join(b.tags, ",") != "honeypot,ssh,telnet,brute-force" {
+	if strings.Join(b.tags, ",") != "honeypot,ssh,telnet,brute-force,bruteforce" {
 		t.Errorf("tags = %v", b.tags)
 	}
 	if b.httpClient.Timeout == 0 || b.httpClient.CheckRedirect == nil {
