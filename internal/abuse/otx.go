@@ -183,7 +183,7 @@ func newOTXFromEnv() (Backend, logrus.Fields) {
 	}
 
 	var tags []string
-	for _, t := range strings.Split(getenv("OTX_TAGS", "honeypot,ssh,telnet,brute-force"), ",") {
+	for _, t := range strings.Split(getenv("OTX_TAGS", "honeypot,ssh,telnet,brute-force,bruteforce"), ",") {
 		if t = strings.TrimSpace(t); t != "" {
 			tags = appendUnique(tags, t)
 		}
@@ -229,7 +229,7 @@ func newOTXFromEnv() (Backend, logrus.Fields) {
 	startup.AddIfNotDefault(otxFields, "OTX_PULSE_ID", b.pulseID, "")
 	startup.AddIfNotDefault(otxFields, "OTX_PULSE_NAME", b.pulseName, otxDefaultPulseName)
 	startup.AddIfNotDefault(otxFields, "OTX_PUBLIC", b.public, true)
-	startup.AddIfNotDefault(otxFields, "OTX_TAGS", strings.Join(b.tags, ","), "honeypot,ssh,telnet,brute-force")
+	startup.AddIfNotDefault(otxFields, "OTX_TAGS", strings.Join(b.tags, ","), "honeypot,ssh,telnet,brute-force,bruteforce")
 	startup.AddIfNotDefault(otxFields, "OTX_INDICATOR_ROLE", b.role, "bruteforce")
 	startup.AddIfNotDefault(otxFields, "OTX_BATCH_SIZE", b.batchSize, 25)
 	startup.AddIfNotDefault(otxFields, "OTX_BATCH_INTERVAL", flushEveryStr, "1h")

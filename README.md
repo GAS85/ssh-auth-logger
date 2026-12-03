@@ -349,15 +349,15 @@ This part is optional, you can skip it and use defaults listed here.
       - OTX_PULSE_NAME="GAS85/ssh-auth-logger honeypot SSH/Telnet brute-force sources"
 
       # Optional values
-      - OTX_BATCH_SIZE=50                           # Report queues the collected attempts and submits the batch once 
-      - OTX_BATCH_INTERVAL=1h                       # Makes sure queued entries do not wait indefinitely for the batch to fill up.
-      - OTX_TLP=white                               # Accepts white, green, amber or red. Red more about in: https://www.cisa.gov/news-events/news/traffic-light-protocol-tlp-definitions-and-usage
-      - OTX_PUBLIC=true                             # OTX_TLP set to amber and red need "false"
-      - OTX_TAGS="honeypot,ssh,telnet,brute-force"  # Tags as comma separated list
-      - OTX_INDICATOR_ROLE=bruteforce               # Role name. An unknown role could make OTX reject every batch.
-      - OTX_REPORT_CLEAR_USERNAME=false             # Report User names to OTX in a clear text
-      - OTX_REPORT_HASHED_PASSWORD=false            # Report hashed Passwords to OTX
-      - OTX_REPORT_CLEAR_PASSWORD=false             # Report Passwords to OTX in a clear text.
+      - OTX_BATCH_SIZE=50                                     # Report queues the collected attempts and submits the batch once 
+      - OTX_BATCH_INTERVAL=1h                                 # Makes sure queued entries do not wait indefinitely for the batch to fill up.
+      - OTX_TLP=white                                         # Accepts white, green, amber or red. Red more about in: https://www.cisa.gov/news-events/news/traffic-light-protocol-tlp-definitions-and-usage
+      - OTX_PUBLIC=true                                       # OTX_TLP set to amber and red need "false"
+      - OTX_TAGS="honeypot,ssh,telnet,brute-force,bruteforce" # Tags as comma separated list
+      - OTX_INDICATOR_ROLE=bruteforce                         # Role name. An unknown role could make OTX reject every batch.
+      - OTX_REPORT_CLEAR_USERNAME=false                       # Report User names to OTX in a clear text
+      - OTX_REPORT_HASHED_PASSWORD=false                      # Report hashed Passwords to OTX
+      - OTX_REPORT_CLEAR_PASSWORD=false                       # Report Passwords to OTX in a clear text.
       # It is strongly recommended to use OTX_REPORT_HASHED_PASSWORD instead.
       # Works only when report of hashed password is disabled and TLP is set to "red"
 ```
