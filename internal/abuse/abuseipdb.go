@@ -113,22 +113,9 @@ func (b *abuseIPDBBackend) Name() string { return "AbuseIPDB" }
 // ReportsPublicKeys implements PublicKeyReporter: public keys are public, so their fingerprints are always included in the comment.
 func (b *abuseIPDBBackend) ReportsPublicKeys() bool { return true }
 
-// Sanitize keeps usernames / passwords only if explicitly enabled. Hashed passwords are cut to the first 8 symbols, as a full SHA1 is easy to revert (kind of k-anonymity model).
-func (b *abuseIPDBBackend) Sanitize(username, password string) (string, string) {
-	if !b.reportClearUsername {
-		username = ""
-	}
-
-	switch {
-	case password == "":
-	case b.reportHashedPassword:
-		password = sha1Hex(password)[:8]
-	case b.reportClearPassword:
-	default:
-		password = ""
-	}
-
-	return username, password
+// Policy implements Backend: usernames / passwords are kept only if explicitly enabled.
+func (b *abuseIPDBBackend) Policy() CredentialPolicy {
+	return CredentialPolicy{ClearUsername: b.reportClearUsername, ClearPassword: b.reportClearPassword, HashedPassword: b.reportHashedPassword}
 }
 
 // categoriesFor returns the AbuseIPDB category list to use for the given protocol
@@ -144,16 +131,19 @@ func (b *abuseIPDBBackend) Report(rep Report) {
 	ip := rep.IP
 	protocol := rep.Protocol
 
-	var usernames, passwords, publicKeys []string
+	if b.isPaused() {
+		logger.WithField("ip", ip).Warn("AbuseIPDB: rate limit reached, report skipped")
+		return
+	}
+
+	var usernames, publicKeys []string
+	passwords := b.Policy().passwords(rep.Creds)
 	for _, c := range rep.Creds {
 		if c.PublicKey != "" {
 			publicKeys = appendUnique(publicKeys, c.PublicKey)
 		}
 		if c.Username != "" {
 			usernames = appendUnique(usernames, c.Username)
-		}
-		if c.Password != "" {
-			passwords = appendUnique(passwords, c.Password)
 		}
 	}
 
@@ -226,12 +216,17 @@ func (b *abuseIPDBBackend) Report(rep Report) {
 		// Read a bounded amount of the body and put the actual rejection reason (bad category, invalid IP, rate limit, etc.) in the JSON error response, which is otherwise thrown away.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
-		logger.WithFields(logrus.Fields{
+		fields := logrus.Fields{
 			"ip":       ip,
 			"status":   resp.Status,
 			"protocol": protocol,
 			"body":     string(body),
-		}).Warnf("AbuseIPDB: report rejected for %s", ip)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Daily limit reached: further reports (and lookups) would be refused too, so stop sending for a while.
+			fields["paused_for"] = b.pauseFor(resp.Header.Get("Retry-After")).String()
+		}
+		logger.WithFields(fields).Warnf("AbuseIPDB: report rejected for %s", ip)
 
 		return
 	}

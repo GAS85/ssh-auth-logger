@@ -267,22 +267,9 @@ func (b *otxBackend) sharesPublicKeys() bool { return b.reportClearPassword || b
 // ReportsPublicKeys implements PublicKeyReporter: public keys are public, so their fingerprints are reported whenever passwords are, hashed or in clear text.
 func (b *otxBackend) ReportsPublicKeys() bool { return b.sharesPublicKeys() }
 
-// Sanitize keeps usernames / passwords only if explicitly enabled, exactly like AbuseIPDB. Hashed passwords are cut to the first 8 symbols, as a full SHA1 is easy to revert.
-func (b *otxBackend) Sanitize(username, password string) (string, string) {
-	if !b.reportClearUsername {
-		username = ""
-	}
-
-	switch {
-	case password == "":
-	case b.reportHashedPassword:
-		password = sha1Hex(password)[:8]
-	case b.reportClearPassword:
-	default:
-		password = ""
-	}
-
-	return username, password
+// Policy implements Backend: usernames / passwords are kept only if explicitly enabled.
+func (b *otxBackend) Policy() CredentialPolicy {
+	return CredentialPolicy{ClearUsername: b.reportClearUsername, ClearPassword: b.reportClearPassword, HashedPassword: b.reportHashedPassword}
 }
 
 // describe renders the credentials of an indicator as its description, empty if nothing may be shared.
@@ -371,18 +358,16 @@ func (b *otxBackend) Report(rep Report) {
 		Title:     truncateUTF8(fmt.Sprintf("%s authentication brute-force attempts against a honeypot", rep.Protocol), otxMaxCommentLen),
 	}
 
-	// The credentials were already filtered by Sanitize; the settings are checked again, so nothing is ever shared by accident.
+	// The credentials were already filtered by the policy; the settings are checked again, so nothing is ever shared by accident.
 	for _, c := range rep.Creds {
 		if b.reportClearUsername && c.Username != "" {
 			ind.usernames = appendUnique(ind.usernames, c.Username)
-		}
-		if (b.reportClearPassword || b.reportHashedPassword) && c.Password != "" {
-			ind.passwords = appendUnique(ind.passwords, c.Password)
 		}
 		if b.sharesPublicKeys() && c.PublicKey != "" {
 			ind.publicKeys = appendUnique(ind.publicKeys, c.PublicKey)
 		}
 	}
+	ind.passwords = b.Policy().passwords(rep.Creds)
 	ind.Description = b.describe(ind)
 
 	b.mu.Lock()

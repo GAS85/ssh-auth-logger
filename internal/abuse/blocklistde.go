@@ -103,23 +103,20 @@ func (b *blocklistDeBackend) Name() string { return "blocklist.de" }
 // ReportsPublicKeys implements PublicKeyReporter: public keys are public, so their fingerprints are always included in the logs, as for AbuseIPDB. A client that only offers keys has no username or password worth sending, the fingerprint is then the actual evidence of the attempt.
 func (b *blocklistDeBackend) ReportsPublicKeys() bool { return true }
 
-// Sanitize keeps usernames / passwords only if explicitly enabled.
-// Hashed passwords are cut to the first 8 symbols (same as the other backends).
-func (b *blocklistDeBackend) Sanitize(username, password string) (string, string) {
-	if !b.reportClearUsername {
-		username = ""
-	}
+// Policy implements Backend: usernames / passwords are kept only if explicitly enabled.
+func (b *blocklistDeBackend) Policy() CredentialPolicy {
+	return CredentialPolicy{ClearUsername: b.reportClearUsername, ClearPassword: b.reportClearPassword, HashedPassword: b.reportHashedPassword}
+}
 
-	switch {
-	case password == "":
-	case b.reportHashedPassword:
-		password = sha1Hex(password)[:8]
-	case b.reportClearPassword:
-	default:
-		password = ""
+// passwordFor is the password text of one credential: the (clear or hashed) password, emptyPasswordLabel for a real empty password, "" if nothing may be shown.
+func (b *blocklistDeBackend) passwordFor(c Credential) string {
+	if c.Password != "" {
+		return c.Password
 	}
-
-	return username, password
+	if c.EmptyPassword && b.Policy().SharesPasswords() {
+		return emptyPasswordLabel
+	}
+	return ""
 }
 
 // serviceFor maps the honeypot protocol to a blocklist.de service name ("" = do not report).
@@ -145,12 +142,12 @@ func (b *blocklistDeBackend) buildLogs(rep Report) string {
 		if c.Username != "" {
 			line += fmt.Sprintf(" user=%q", truncateUTF8(c.Username, blocklistDeMaxFieldLen))
 		}
-		if c.Password != "" {
+		if pw := b.passwordFor(c); pw != "" {
 			label := "password"
 			if b.reportHashedPassword {
 				label = "password_sha1_prefix"
 			}
-			line += fmt.Sprintf(" %s=%q", label, truncateUTF8(c.Password, blocklistDeMaxFieldLen))
+			line += fmt.Sprintf(" %s=%q", label, truncateUTF8(pw, blocklistDeMaxFieldLen))
 		}
 		if c.PublicKey != "" {
 			line += fmt.Sprintf(" publickey=%q", truncateUTF8(c.PublicKey, blocklistDeMaxFieldLen))

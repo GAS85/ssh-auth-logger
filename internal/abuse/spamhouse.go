@@ -35,7 +35,7 @@ type spamhausSource struct {
 
 // spamhausBackend reports abusive IPs to https://submit.spamhaus.org
 //
-// Reports are sent per IP, like AbuseIPDB. No usernames or passwords are ever collected or transmitted: Sanitize drops them before they are stored, and the request has no field for them.
+// Reports are sent per IP, like AbuseIPDB. No usernames or passwords are ever collected or transmitted: the empty policy drops them before they are stored, and the request has no field for them.
 type spamhausBackend struct {
 	apiKey     string
 	threatType string
@@ -82,8 +82,8 @@ func newSpamhausFromEnv() (Backend, logrus.Fields) {
 
 func (b *spamhausBackend) Name() string { return "Spamhaus" }
 
-// Sanitize drops everything: usernames and passwords are never retained or sent to Spamhaus.
-func (b *spamhausBackend) Sanitize(string, string) (string, string) { return "", "" }
+// Policy drops everything: usernames and passwords are never retained or sent to Spamhaus.
+func (b *spamhausBackend) Policy() CredentialPolicy { return CredentialPolicy{} }
 
 // reasonFor builds the submission reason, worded like the AbuseIPDB comment. It is limited to Spamhaus' 255 characters.
 func reasonFor(protocol, ip string) string {

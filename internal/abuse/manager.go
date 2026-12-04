@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,15 @@ const abuseMinimumAttempts = 2
 // maxCredsPerWindow bounds how many distinct credential pairs are remembered per IP and backend between two reports, so a noisy attacker cannot grow memory without limit.
 const maxCredsPerWindow = 100
 
+// defaultMaxTrackedIPs bounds the number of IPs whose state is kept at once. A scan from a huge botnet would otherwise grow the map until the next cleanup. When the limit is reached the least recently seen tenth is dropped (reporting those that qualify first).
+const defaultMaxTrackedIPs = 100000
+
+// Reports are handed to backends by a bounded set of goroutines: at most maxConcurrentReports Backend.Report calls per backend run at the same time, and at most maxQueuedReports wait. Beyond that reports are dropped (and counted), so a flood cannot exhaust memory or hammer a rate-limited API.
+const (
+	maxConcurrentReports = 4
+	maxQueuedReports     = 1000
+)
+
 // Dependencies injected by the caller through Setup. The package cannot import package main, so these replace main's logger, getEnvWithDefault, appName and version.
 var (
 	logger    = logrus.NewEntry(logrus.StandardLogger())
@@ -74,6 +84,58 @@ type Credential struct {
 	Password string
 	// PublicKey is "<type> <SHA256 fingerprint>" of the public key offered in the attempt, empty for password attempts. Only set for backends that implement PublicKeyReporter.
 	PublicKey string
+	// KeyAttempt is true if the attempt was a public-key authentication. Such an attempt has no password at all, which is different from an empty password. Set for every backend, whether it receives the key or not.
+	KeyAttempt bool
+	// EmptyPassword is true if the attacker really tried an empty password (a password attempt whose password was ""). It is a fact about the attempt, not a secret, so it is set even when the backend withholds passwords (Password is "" then).
+	EmptyPassword bool
+}
+
+// emptyPasswordLabel stands for an empty password in text reports.
+const emptyPasswordLabel = "<empty>"
+
+// CredentialPolicy says what a backend may keep and transmit of the credentials it sees. It is the single implementation of the privacy rules; backends only describe their settings through Backend.Policy.
+type CredentialPolicy struct {
+	ClearUsername  bool // usernames are kept as they are
+	ClearPassword  bool // passwords are kept as they are
+	HashedPassword bool // passwords are replaced by the first 8 hex digits of their SHA-1 (takes precedence over ClearPassword)
+}
+
+// Apply returns the username and password the policy allows to keep. Hashed passwords are cut to the first 8 symbols, as a full SHA-1 is easy to revert (kind of k-anonymity model). An empty password stays empty.
+func (p CredentialPolicy) Apply(username, password string) (string, string) {
+	if !p.ClearUsername {
+		username = ""
+	}
+
+	switch {
+	case password == "":
+	case p.HashedPassword:
+		password = sha1Hex(password)[:8]
+	case p.ClearPassword:
+	default:
+		password = ""
+	}
+
+	return username, password
+}
+
+// SharesPasswords reports whether passwords (clear or hashed) are transmitted at all.
+func (p CredentialPolicy) SharesPasswords() bool { return p.ClearPassword || p.HashedPassword }
+
+// passwords collects the distinct passwords of a report for text-based backends. A real empty password is listed as emptyPasswordLabel. Nothing is returned if the policy withholds passwords.
+func (p CredentialPolicy) passwords(creds []Credential) []string {
+	if !p.SharesPasswords() {
+		return nil
+	}
+	var out []string
+	for _, c := range creds {
+		switch {
+		case c.Password != "":
+			out = appendUnique(out, c.Password)
+		case c.EmptyPassword:
+			out = appendUnique(out, emptyPasswordLabel)
+		}
+	}
+	return out
 }
 
 // Report is what a backend receives once an IP has reached the threshold.
@@ -88,8 +150,8 @@ type Backend interface {
 	// Name is used in log messages.
 	Name() string
 
-	// Sanitize returns the username/password this backend is allowed to keep and transmit (empty strings if it must not). It is called for every failed attempt, so nothing a backend does not want is ever retained in memory.
-	Sanitize(username, password string) (string, string)
+	// Policy says which credentials this backend is allowed to keep and transmit. The Manager applies it to every failed attempt, so nothing a backend does not want is ever retained in memory.
+	Policy() CredentialPolicy
 
 	// Report delivers one report. The core calls it in its own goroutine, so it may block on network I/O without affecting authentication handling.
 	Report(rep Report)
@@ -140,7 +202,7 @@ type reputationEntry struct {
 
 // abuseIPState contains reporting state for one source IP.
 type abuseIPState struct {
-	// attempts and lastReported belong to the cooldown track: the backends that are subject to ABUSE_REPORT_INTERVAL. Attempts during the cooldown are not counted here.
+	// attempts and lastReported belong to the cooldown track: the backends that are subject to ABUSE_REPORT_INTERVAL. Attempts during the cooldown are counted, but only trigger a report once the cooldown is over.
 	attempts     int
 	lastReported time.Time
 	// exemptAttempts is the counter of the exempt track (see CooldownExempt). It is never paused by a cooldown.
@@ -169,6 +231,8 @@ type Manager struct {
 	stateExpiry  time.Duration
 
 	ips map[string]*abuseIPState
+	// maxIPs is the most IPs tracked at once (see defaultMaxTrackedIPs).
+	maxIPs int
 
 	// IP reputation lookups. checker is nil if no backend offers (or enables) them. repMu is separate from mu so lookups never contend with failure counting; never take mu while holding repMu.
 	checker ReputationChecker
@@ -178,6 +242,10 @@ type Manager struct {
 	// Report statistics. reportsTriggered counts threshold events (one per IP report); sent counts the dispatches to each backend (same index as backends). A dispatch is the hand-over to the backend, not a confirmed delivery: Backend.Report has no result.
 	reportsTriggered atomic.Uint64
 	sent             []atomic.Uint64
+	// dropped counts reports a backend never received because its queue was full (same index as backends). waiting is the number of reports queued or running per backend; slots limits how many of them run at once.
+	dropped []atomic.Uint64
+	waiting []atomic.Int64
+	slots   []chan struct{}
 
 	// inflight counts Backend.Report calls that have been started but have not returned yet; Flush waits for them.
 	inflight atomic.Int64
@@ -203,8 +271,12 @@ func NewManager(
 		cleanupEvery:  cleanupEvery,
 		stateExpiry:   stateExpiry,
 		ips:           make(map[string]*abuseIPState),
+		maxIPs:        defaultMaxTrackedIPs,
 		rep:           make(map[string]*reputationEntry),
 		sent:          make([]atomic.Uint64, len(backends)),
+		dropped:       make([]atomic.Uint64, len(backends)),
+		waiting:       make([]atomic.Int64, len(backends)),
+		slots:         make([]chan struct{}, len(backends)),
 		done:          make(chan struct{}),
 	}
 
@@ -212,6 +284,10 @@ func NewManager(
 	m.minAttempts = abuseMinimumAttempts
 	if attemptsLimit < m.minAttempts {
 		m.minAttempts = attemptsLimit
+	}
+
+	for i := range backends {
+		m.slots[i] = make(chan struct{}, maxConcurrentReports)
 	}
 
 	for i, b := range backends {
@@ -246,6 +322,8 @@ type Stats struct {
 	ReportsSent uint64
 	// SentByBackend is the same per backend name.
 	SentByBackend map[string]uint64
+	// ReportsDropped is the number of reports dropped because a backend could not keep up (queue full).
+	ReportsDropped uint64
 }
 
 // Stats returns the current reporting counters. It is safe for concurrent use and on a nil Manager. Reports are counted when dispatched; a backend may still fail or hold them in a batch that is not flushed.
@@ -259,6 +337,7 @@ func (m *Manager) Stats() Stats {
 		n := m.sent[i].Load()
 		st.ReportsSent += n
 		st.SentByBackend[b.Name()] += n
+		st.ReportsDropped += m.dropped[i].Load()
 	}
 	return st
 }
@@ -306,8 +385,18 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 
 	m.mu.Lock()
 
+	// What is evicted to make room is reported after the lock is released.
+	var evicted []pendingReport
+	unlock := func() {
+		m.mu.Unlock()
+		m.sendPending(logger, "tracking limit reached, state of", evicted)
+	}
+
 	state, exists := m.ips[ip]
 	if !exists {
+		if len(m.ips) >= m.maxIPs {
+			evicted = m.evictOldest(now)
+		}
 		state = &abuseIPState{creds: make([][]Credential, len(m.backends))}
 		m.ips[ip] = state
 	}
@@ -316,8 +405,12 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 
 	// Each backend decides what it is willing to retain (clear / hashed / nothing).
 	for i, b := range m.backends {
-		u, p := b.Sanitize(username, password)
-		c := Credential{Time: now, Username: u, Password: p}
+		u, p := b.Policy().Apply(username, password)
+		c := Credential{
+			Time: now, Username: u, Password: p,
+			KeyAttempt:    publicKey != "",
+			EmptyPassword: publicKey == "" && password == "",
+		}
 		if kr, ok := b.(PublicKeyReporter); ok && kr.ReportsPublicKeys() {
 			c.PublicKey = publicKey
 		}
@@ -326,7 +419,7 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 
 	// An attempt with an empty username, an empty password and no public key (judged on the raw input, before any backend sanitizing) is still remembered above, but it does not count towards the report threshold and can never trigger a report on its own.
 	if username == "" && password == "" && publicKey == "" {
-		m.mu.Unlock()
+		unlock()
 		return false
 	}
 
@@ -347,24 +440,23 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 	}
 
 	if m.hasCooled {
+		// Attempts are counted during the cooldown too, so an IP that keeps going is reported again as soon as the cooldown ends, instead of starting from zero.
+		state.attempts++
+		state.protocol = protocol
 		if !state.lastReported.IsZero() && now.Sub(state.lastReported) < m.reportEvery {
 			logger.WithField("ip", ip).Debug("IP has already been reported and is in cooldown period")
-		} else {
-			state.attempts++
-			state.protocol = protocol
-			if state.attempts >= m.attemptsLimit {
-				// Mark the IP as reported BEFORE starting the goroutines.
-				// If several authentication attempts arrive concurrently, only one of them should schedule a report.
-				state.lastReported = now
-				state.attempts = 0
-				m.markTrack(fire, false)
-				fired = true
-			}
+		} else if state.attempts >= m.attemptsLimit {
+			// Mark the IP as reported BEFORE starting the goroutines.
+			// If several authentication attempts arrive concurrently, only one of them should schedule a report.
+			state.lastReported = now
+			state.attempts = 0
+			m.markTrack(fire, false)
+			fired = true
 		}
 	}
 
 	if !fired {
-		m.mu.Unlock()
+		unlock()
 		return false
 	}
 
@@ -377,7 +469,7 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 		}
 	}
 
-	m.mu.Unlock()
+	unlock()
 
 	logger.WithFields(logrus.Fields{
 		"ip":       ip,
@@ -389,6 +481,37 @@ func (m *Manager) record(ip, protocol, username, password, publicKey string) boo
 	m.dispatch(ip, protocol, snapshots, fire)
 
 	return true
+}
+
+// evictOldest drops the least recently seen tenth of the tracked IPs and returns the reports for those that had made enough attempts. The caller must hold mu and send the result with sendPending after releasing it.
+func (m *Manager) evictOldest(now time.Time) []pendingReport {
+	n := len(m.ips) / 10
+	if n < 1 {
+		n = 1
+	}
+
+	type seen struct {
+		ip string
+		at time.Time
+	}
+	all := make([]seen, 0, len(m.ips))
+	for ip, s := range m.ips {
+		all = append(all, seen{ip, s.lastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+
+	victims := make(map[*abuseIPState]bool, n)
+	for _, v := range all[:n] {
+		victims[m.ips[v.ip]] = true
+	}
+
+	pending := m.takeUnreported(now, func(s *abuseIPState) bool { return victims[s] })
+	for _, v := range all[:n] {
+		delete(m.ips, v.ip)
+	}
+
+	logger.WithFields(logrus.Fields{"removed": n, "remaining": len(m.ips)}).Warn("Abuse: too many IPs tracked, least recently seen dropped")
+	return pending
 }
 
 // markTrack sets mask[i] for every backend of the exempt track (exempt true) or of the cooldown track (exempt false).
@@ -418,12 +541,21 @@ func (m *Manager) dispatch(ip, protocol string, creds [][]Credential, mask []boo
 		if !mask[i] {
 			continue
 		}
+		if m.waiting[i].Add(1) > maxQueuedReports {
+			m.waiting[i].Add(-1)
+			m.dropped[i].Add(1)
+			logger.WithFields(logrus.Fields{"backend": b.Name(), "ip": ip}).Warn("Abuse: backend is not keeping up, report dropped")
+			continue
+		}
 		m.sent[i].Add(1)
 		m.inflight.Add(1)
-		go func(b Backend, rep Report) {
+		go func(i int, b Backend, rep Report) {
 			defer m.inflight.Add(-1)
+			defer m.waiting[i].Add(-1)
+			m.slots[i] <- struct{}{}
+			defer func() { <-m.slots[i] }()
 			b.Report(rep)
-		}(b, Report{IP: ip, Protocol: protocol, Creds: creds[i]})
+		}(i, b, Report{IP: ip, Protocol: protocol, Creds: creds[i]})
 	}
 }
 
@@ -633,7 +765,8 @@ func (m *Manager) cleanupReputation(now time.Time) {
 // addCredential appends c unless the same username/password pair is already present or the per-window cap has been reached.
 func addCredential(list []Credential, c Credential) []Credential {
 	for _, existing := range list {
-		if existing.Username == c.Username && existing.Password == c.Password && existing.PublicKey == c.PublicKey {
+		if existing.Username == c.Username && existing.Password == c.Password && existing.PublicKey == c.PublicKey &&
+			existing.KeyAttempt == c.KeyAttempt && existing.EmptyPassword == c.EmptyPassword {
 			return list
 		}
 	}
