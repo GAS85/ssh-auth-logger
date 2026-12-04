@@ -328,7 +328,7 @@ This part is optional, you can skip it and use defaults listed here.
       - DSHIELD_API_KEY=someKey   # Your API Key. Get one after registration: https://www.dshield.org/myaccount.html
 
       # Optional values
-      - DSHIELD_BATCH_SIZE=50                # Report queues the collected attempts and submits the batch once 
+      - DSHIELD_BATCH_SIZE=50                # Report queues the collected attempts and submits the batch once
       - DSHIELD_BATCH_INTERVAL=10m           # Makes sure queued entries do not wait indefinitely for the batch to fill up.
       - DSHIELD_DEBUG=false                  # Use debug API instead of Production
       - DSHIELD_REPORT_CLEAR_USERNAME=true   # Report User names to DShield in a clear text
@@ -344,12 +344,13 @@ This part is optional, you can skip it and use defaults listed here.
       - OTX_ENABLED=false     # Enable OTX reporting
       - OTX_API_KEY=someKey   # Your API Key. Get one after registration: https://otx.alienvault.com/settings
       - OTX_PULSE_ID=pulse ID # The pulse ID is logged on creation.
-                              # Set OTX_PULSE_ID to keep appending to it after a restart. 
+                              # Set OTX_PULSE_ID to keep appending to it after a restart.
                               # Without it, each restart creates a new pulse.
       - OTX_PULSE_NAME="GAS85/ssh-auth-logger honeypot SSH/Telnet brute-force sources"
 
       # Optional values
-      - OTX_BATCH_SIZE=50                                     # Report queues the collected attempts and submits the batch once 
+      - OTX_BATCH_SIZE=50                                     # Report queues the collected attempts and submits the batch once
+      - OTX_MAX_INDICATORS=14900                              # OTX claims to refuse pulses with more than 15000 indicators. A new pulse is started when OTX_MAX_INDICATORS is reached. There is no API documentation update provided, support requests not answered, currently automatic detection is a guess in an alpha version support.
       - OTX_BATCH_INTERVAL=1h                                 # Makes sure queued entries do not wait indefinitely for the batch to fill up.
       - OTX_TLP=white                                         # Accepts white, green, amber or red. Red more about in: https://www.cisa.gov/news-events/news/traffic-light-protocol-tlp-definitions-and-usage
       - OTX_PUBLIC=true                                       # OTX_TLP set to amber and red need "false"

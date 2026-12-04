@@ -45,6 +45,9 @@ const (
 
 	// Title and Description are limited to 1024, so common limiter used
 	otxMaxCommentLen = 1024
+
+	// OTX refuses pulses with more than 15000 indicators. A new pulse is started a little earlier by default (OTX_MAX_INDICATORS).
+	otxDefaultMaxIndicators = 14900
 )
 
 // otxIndicator is one entry of a pulse.
@@ -96,8 +99,10 @@ type otxBackend struct {
 	reportClearPassword  bool
 	reportHashedPassword bool
 
-	batchSize  int
-	flushEvery time.Duration
+	batchSize int
+	// maxIndicators is how many indicators one pulse receives before a new pulse is started (0: never rotate on count, only when OTX rejects a batch because the pulse is full).
+	maxIndicators int
+	flushEvery    time.Duration
 	// flushEveryStr is OTX_BATCH_INTERVAL as the user wrote it (e.g. "1h"), used in the pulse description.
 	flushEveryStr string
 
@@ -108,7 +113,12 @@ type otxBackend struct {
 
 	mu      sync.Mutex
 	pulseID string // set from OTX_PULSE_ID or from the first successful create
-	batch   []otxIndicator
+	// pulseCount is how many indicators this process added to pulseID; pulses started earlier (OTX_PULSE_ID) count from zero. pulses is the number of pulses created by this process, used to name them.
+	pulseCount int
+	pulses     int
+	// prevPulseID is the pulse that was full when the current one was started; the new pulse links to it.
+	prevPulseID string
+	batch       []otxIndicator
 
 	done     chan struct{} // closed by stop
 	loopDone chan struct{} // closed when flushLoop has exited
@@ -175,6 +185,11 @@ func newOTXFromEnv() (Backend, logrus.Fields) {
 		logrus.Fatal("Invalid OTX_TLP environment variable: white is not allowed with OTX_REPORT_CLEAR_USERNAME or OTX_REPORT_HASHED_PASSWORD (use green or higher)")
 	}
 
+	maxIndicators, err := strconv.Atoi(getenv("OTX_MAX_INDICATORS", strconv.Itoa(otxDefaultMaxIndicators)))
+	if err != nil || maxIndicators < 0 {
+		logrus.Fatal("Invalid OTX_MAX_INDICATORS environment variable")
+	}
+
 	pulseName := getenv("OTX_PULSE_NAME", otxDefaultPulseName)
 	pulseID := getenv("OTX_PULSE_ID", "")
 	// The name is only sent when a new pulse is created. With OTX_PULSE_ID the existing pulse is edited and its name is never touched, so it is not checked then.
@@ -206,6 +221,7 @@ func newOTXFromEnv() (Backend, logrus.Fields) {
 		reportHashedPassword: hashedPassword,
 
 		batchSize:     batchSize,
+		maxIndicators: maxIndicators,
 		flushEvery:    flushEvery,
 		flushEveryStr: flushEveryStr,
 
@@ -232,6 +248,7 @@ func newOTXFromEnv() (Backend, logrus.Fields) {
 	startup.AddIfNotDefault(otxFields, "OTX_TAGS", strings.Join(b.tags, ","), "honeypot,ssh,telnet,brute-force,bruteforce")
 	startup.AddIfNotDefault(otxFields, "OTX_INDICATOR_ROLE", b.role, "bruteforce")
 	startup.AddIfNotDefault(otxFields, "OTX_BATCH_SIZE", b.batchSize, 25)
+	startup.AddIfNotDefault(otxFields, "OTX_MAX_INDICATORS", b.maxIndicators, otxDefaultMaxIndicators)
 	startup.AddIfNotDefault(otxFields, "OTX_BATCH_INTERVAL", flushEveryStr, "1h")
 	startup.AddIfNotDefault(otxFields, "OTX_REPORT_CLEAR_USERNAME", b.reportClearUsername, false)
 	startup.AddIfNotDefault(otxFields, "OTX_REPORT_CLEAR_PASSWORD", b.reportClearPassword, false)
@@ -471,12 +488,20 @@ func (b *otxBackend) flush() {
 // submit creates the pulse (first batch) or adds the batch to the existing pulse. The returned bool tells whether a
 // retry later makes sense (network error / 5xx / 429) or not (rejected request, e.g. invalid API key or pulse id).
 func (b *otxBackend) submit(batch []otxIndicator) (retry bool, err error) {
-	b.mu.Lock()
-	pulseID := b.pulseID
-	b.mu.Unlock()
-
 	// Title and Description are checked right before sending, whatever put the entries in the queue.
 	batch = limitIndicators(batch)
+
+	b.mu.Lock()
+	// A pulse that would grow beyond the limit is left as it is, the batch starts the next one.
+	if b.pulseID != "" && b.maxIndicators > 0 && b.pulseCount+len(batch) > b.maxIndicators {
+		logger.WithFields(logrus.Fields{"pulse": b.pulseID, "indicators": b.pulseCount}).
+			Info("OTX: pulse is full, starting a new one. Set OTX_PULSE_ID to the new id after a restart")
+		b.prevPulseID, b.pulseID, b.pulseCount = b.pulseID, "", 0
+	}
+	pulseID := b.pulseID
+	pulses := b.pulses
+	prevPulse := b.prevPulseID
+	b.mu.Unlock()
 
 	var (
 		method = http.MethodPost
@@ -485,13 +510,24 @@ func (b *otxBackend) submit(batch []otxIndicator) (retry bool, err error) {
 	)
 
 	if pulseID == "" {
+		name := b.pulseName
+		references := []string{otxReferenceURL}
+		if pulses > 0 {
+			// Same name for a follow-up pulse would be confusing in the OTX list.
+			suffix := fmt.Sprintf(" (part %d)", pulses+1)
+			name = truncateUTF8(name, otxMaxNameLen-len(suffix)) + suffix
+		}
+		if prevPulse != "" {
+			// Link the follow-up pulse to the one that was full.
+			references = append(references, b.baseURL+"/pulse/"+url.PathEscape(prevPulse))
+		}
 		body, err = json.Marshal(otxCreateBody{
-			Name:        b.pulseName,
+			Name:        name,
 			Description: truncateUTF8(b.pulseDescription(), otxMaxCommentLen),
 			Public:      b.public,
 			TLP:         b.tlp,
 			Tags:        b.tags,
-			References:  []string{otxReferenceURL},
+			References:  references,
 			Indicators:  batch,
 		})
 	} else {
@@ -527,6 +563,16 @@ func (b *otxBackend) submit(batch []otxIndicator) (retry bool, err error) {
 			snippet = snippet[:4096]
 		}
 		retry = resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		// A full pulse (the count above can be off, e.g. after OTX_PULSE_ID) is answered with 400. The batch is not at fault: start a new pulse and send it there.
+		if pulseID != "" && resp.StatusCode == http.StatusBadRequest && looksLikePulseFull(snippet) {
+			b.mu.Lock()
+			if b.pulseID == pulseID {
+				b.prevPulseID, b.pulseID, b.pulseCount = pulseID, "", 0
+			}
+			b.mu.Unlock()
+			logger.WithField("pulse", pulseID).Warn("OTX: pulse seems to be full, the next batch starts a new pulse")
+			retry = true
+		}
 		return retry, fmt.Errorf("status %s: %s", resp.Status, snippet)
 	}
 
@@ -537,13 +583,24 @@ func (b *otxBackend) submit(batch []otxIndicator) (retry bool, err error) {
 		if json.Unmarshal(respBody, &created) == nil && created.ID != "" {
 			b.mu.Lock()
 			b.pulseID = created.ID
+			b.pulseCount = len(batch)
+			b.pulses++
 			b.mu.Unlock()
 			logger.WithField("pulse", created.ID).
 				Infof("OTX: pulse created. Set OTX_PULSE_ID=%s to keep using it after a restart", created.ID)
 		} else {
 			// Submitted, but we cannot append later: the next batch will create another pulse.
 			logger.Warn("OTX: pulse created but the response has no id")
+			b.mu.Lock()
+			b.pulses++
+			b.mu.Unlock()
 		}
+	} else {
+		b.mu.Lock()
+		if b.pulseID == pulseID {
+			b.pulseCount += len(batch)
+		}
+		b.mu.Unlock()
 	}
 
 	logger.WithFields(logrus.Fields{
@@ -552,4 +609,11 @@ func (b *otxBackend) submit(batch []otxIndicator) (retry bool, err error) {
 	}).Info("OTX: indicators submitted")
 
 	return false, nil
+}
+
+// looksLikePulseFull recognises the rejection of a batch because the pulse reached OTX' indicator limit. The wording is not documented, so only the obvious markers are checked.
+func looksLikePulseFull(body []byte) bool {
+	s := strings.ToLower(string(body))
+	return strings.Contains(s, "15000") || strings.Contains(s, "15,000") ||
+		(strings.Contains(s, "indicators") && (strings.Contains(s, "maximum") || strings.Contains(s, "limit") || strings.Contains(s, "too many")))
 }
