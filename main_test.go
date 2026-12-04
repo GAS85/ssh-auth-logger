@@ -1620,27 +1620,27 @@ func (m *mockErrorConn) Write(b []byte) (n int, err error) {
 
 // chanBackend is an abuse.Backend that forwards every report to a channel.
 type chanBackend struct {
-	ch       chan abuse.Report
-	sanitize func(u, p string) (string, string)
+	ch     chan abuse.Report
+	policy abuse.CredentialPolicy
 }
 
 func (b *chanBackend) Name() string { return "test" }
 
-func (b *chanBackend) Sanitize(u, p string) (string, string) {
-	if b.sanitize != nil {
-		return b.sanitize(u, p)
-	}
-	return u, p
-}
+func (b *chanBackend) Policy() abuse.CredentialPolicy { return b.policy }
 
 func (b *chanBackend) Report(r abuse.Report) { b.ch <- r }
 
 // installReporter replaces the global abuseReporter with a Manager that reports to the returned channel as soon as `threshold` failures were seen.
-func installReporter(t *testing.T, threshold int, sanitize func(u, p string) (string, string)) <-chan abuse.Report {
+// policy nil means the backend keeps usernames and passwords in clear.
+func installReporter(t *testing.T, threshold int, policy *abuse.CredentialPolicy) <-chan abuse.Report {
 	t.Helper()
 	ch := make(chan abuse.Report, 16)
+	p := abuse.CredentialPolicy{ClearUsername: true, ClearPassword: true}
+	if policy != nil {
+		p = *policy
+	}
 	m := abuse.NewManager(
-		[]abuse.Backend{&chanBackend{ch: ch, sanitize: sanitize}},
+		[]abuse.Backend{&chanBackend{ch: ch, policy: p}},
 		threshold, time.Hour, time.Hour, time.Hour,
 	)
 	old := abuseReporter
@@ -1681,11 +1681,11 @@ func TestAbuse_TelnetFailureIsReported(t *testing.T) {
 }
 
 func TestAbuse_BackendSanitizeDecidesWhatIsReported(t *testing.T) {
-	// TELNET_LOG_CLEAR_PASSWORD only controls the local log. What a reporting service receives is decided solely by that backend's own Sanitize.
+	// TELNET_LOG_CLEAR_PASSWORD only controls the local log. What a reporting service receives is decided solely by that backend's own policy.
 	telnetLogClearPassword = false
 	defer func() { telnetLogClearPassword = true }()
 
-	reports := installReporter(t, 1, func(u, _ string) (string, string) { return u, "" })
+	reports := installReporter(t, 1, &abuse.CredentialPolicy{ClearUsername: true})
 
 	addr := startTelnetServer(t)
 	doTelnetLogin(t, addr, "root", "topsecret")

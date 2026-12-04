@@ -15,9 +15,11 @@ import (
 
 type sinkBackend struct{ ch chan abuse.Report }
 
-func (b *sinkBackend) Name() string                          { return "test" }
-func (b *sinkBackend) Sanitize(u, p string) (string, string) { return u, p }
-func (b *sinkBackend) Report(r abuse.Report)                 { b.ch <- r }
+func (b *sinkBackend) Name() string { return "test" }
+func (b *sinkBackend) Policy() abuse.CredentialPolicy {
+	return abuse.CredentialPolicy{ClearUsername: true, ClearPassword: true}
+}
+func (b *sinkBackend) Report(r abuse.Report) { b.ch <- r }
 
 func TestStats_ShutdownLineContainsAllCounters(t *testing.T) {
 	// A LOG_FILTER formatter on the global logger must not be able to strip the statistics.

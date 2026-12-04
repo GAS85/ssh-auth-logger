@@ -116,7 +116,7 @@ func otxRep(ip, proto string) Report { return Report{IP: ip, Protocol: proto} }
 
 func TestOTX_NeverKeepsCredentials(t *testing.T) {
 	b := newOTXForTest("")
-	if u, p := b.Sanitize("root", "hunter2"); u != "" || p != "" {
+	if u, p := b.Policy().Apply("root", "hunter2"); u != "" || p != "" {
 		t.Errorf("got (%q,%q), OTX must not retain credentials", u, p)
 	}
 	if b.Name() != "OTX" {
@@ -763,7 +763,7 @@ func TestOTX_Sanitize(t *testing.T) {
 			b := newOTXForTest("", func(b *otxBackend) {
 				b.reportClearUsername, b.reportClearPassword, b.reportHashedPassword = tc.clearUser, tc.clearPW, tc.hashd
 			})
-			u, p := b.Sanitize(tc.inUser, tc.inPW)
+			u, p := b.Policy().Apply(tc.inUser, tc.inPW)
 			if u != tc.wantUser || p != tc.wantPW {
 				t.Errorf("Sanitize(%q,%q) = (%q,%q), want (%q,%q)", tc.inUser, tc.inPW, u, p, tc.wantUser, tc.wantPW)
 			}

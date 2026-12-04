@@ -81,7 +81,7 @@ func decodeSubmission(t *testing.T, raw []byte) spamhausSubmission {
 func TestSpamhaus_SanitizeDropsEverything(t *testing.T) {
 	b := newSpamhausForTest("")
 	for _, c := range [][2]string{{"root", "hunter2"}, {"", "x"}, {"admin", ""}, {"", ""}} {
-		if u, p := b.Sanitize(c[0], c[1]); u != "" || p != "" {
+		if u, p := b.Policy().Apply(c[0], c[1]); u != "" || p != "" {
 			t.Errorf("Sanitize(%q,%q) = (%q,%q), want nothing retained", c[0], c[1], u, p)
 		}
 	}
