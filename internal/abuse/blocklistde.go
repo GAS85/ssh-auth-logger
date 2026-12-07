@@ -108,13 +108,13 @@ func (b *blocklistDeBackend) Policy() CredentialPolicy {
 	return CredentialPolicy{ClearUsername: b.reportClearUsername, ClearPassword: b.reportClearPassword, HashedPassword: b.reportHashedPassword}
 }
 
-// passwordFor is the password text of one credential: the (clear or hashed) password, emptyPasswordLabel for a real empty password, "" if nothing may be shown.
+// passwordFor is the password text of one credential: the (clear or hashed) password, emptyPasswordText for a real empty password, "" if nothing may be shown.
 func (b *blocklistDeBackend) passwordFor(c Credential) string {
 	if c.Password != "" {
 		return c.Password
 	}
 	if c.EmptyPassword && b.Policy().SharesPasswords() {
-		return emptyPasswordLabel
+		return b.Policy().emptyPasswordText()
 	}
 	return ""
 }

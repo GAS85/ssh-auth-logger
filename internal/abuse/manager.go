@@ -121,7 +121,18 @@ func (p CredentialPolicy) Apply(username, password string) (string, string) {
 // SharesPasswords reports whether passwords (clear or hashed) are transmitted at all.
 func (p CredentialPolicy) SharesPasswords() bool { return p.ClearPassword || p.HashedPassword }
 
-// passwords collects the distinct passwords of a report for text-based backends. A real empty password is listed as emptyPasswordLabel. Nothing is returned if the policy withholds passwords.
+// emptyPasswordText is how a real empty password appears in text reports: the same truncated SHA-1 as any other password if passwords are hashed (so it can be matched, da39a3ee), emptyPasswordLabel if they are sent in clear.
+func (p CredentialPolicy) emptyPasswordText() string {
+	if p.HashedPassword {
+		// Calculate it
+		// return sha1Hex("")[:8]
+		// Just return empty password sha1 prefix
+		return "da39a3ee"
+	}
+	return emptyPasswordLabel
+}
+
+// passwords collects the distinct passwords of a report for text-based backends. A real empty password is listed through emptyPasswordText. Nothing is returned if the policy withholds passwords.
 func (p CredentialPolicy) passwords(creds []Credential) []string {
 	if !p.SharesPasswords() {
 		return nil
@@ -132,7 +143,7 @@ func (p CredentialPolicy) passwords(creds []Credential) []string {
 		case c.Password != "":
 			out = appendUnique(out, c.Password)
 		case c.EmptyPassword:
-			out = appendUnique(out, emptyPasswordLabel)
+			out = appendUnique(out, p.emptyPasswordText())
 		}
 	}
 	return out

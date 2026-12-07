@@ -391,3 +391,38 @@ func TestOTX_UnrelatedBadRequestIsNotRetried(t *testing.T) {
 		t.Errorf("a bad batch must be dropped and the pulse kept (queued %d, pulse %q)", len(b.queued()), b.currentPulse())
 	}
 }
+
+func TestHashedPasswordMode_EmptyPasswordIsReportedAsItsSHA1(t *testing.T) {
+	const want = "da39a3ee" // first 8 hex digits of SHA-1("")
+	if got := sha1Hex("")[:8]; got != want {
+		t.Fatalf("sha1 prefix of empty string = %s", got)
+	}
+	cred := []Credential{{Time: time.Now(), EmptyPassword: true}}
+
+	// AbuseIPDB
+	rec := newRecorder(200, `{}`)
+	newAbuseIPDBForTest(rec, func(b *abuseIPDBBackend) { b.reportHashedPassword = true }).
+		Report(Report{IP: "203.0.113.30", Protocol: "SSH", Creds: cred})
+	if c := rec.only(t).form.Get("comment"); !strings.Contains(c, want) || strings.Contains(c, emptyPasswordLabel) {
+		t.Errorf("AbuseIPDB comment = %q", c)
+	}
+
+	// blocklist.de
+	b := &blocklistDeBackend{reportHashedPassword: true}
+	if logs := b.buildLogs(Report{IP: "203.0.113.31", Protocol: "SSH", Creds: cred}); !strings.Contains(logs, "password_sha1_prefix=\""+want+"\"") {
+		t.Errorf("blocklist.de logs = %q", logs)
+	}
+
+	// OTX
+	srv := newOTXServer(t)
+	o := newOTXForTest(srv.URL, func(o *otxBackend) { o.reportHashedPassword = true; o.tlp = "green" })
+	o.Report(Report{IP: "203.0.113.32", Protocol: "SSH", Creds: cred})
+	if q := o.queued(); len(q) != 1 || !strings.Contains(q[0].Description, want) {
+		t.Errorf("OTX queued = %+v", q)
+	}
+
+	// Clear mode keeps the readable label.
+	if got := (CredentialPolicy{ClearPassword: true}).emptyPasswordText(); got != emptyPasswordLabel {
+		t.Errorf("clear mode text = %q", got)
+	}
+}
