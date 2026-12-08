@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:26-alpine
 
 ARG STATS_URL=http://127.0.0.1:8080/stats
 ARG LOG_FILE_PATH=/var/log/ssh-auth-logger.log
@@ -34,4 +34,4 @@ HEALTHCHECK \
     --start-period=5s \
     CMD ["sh", "-c", "wget --spider http://127.0.0.1:$DASHBOARD_PORT"]
 
-CMD node server.js
+CMD ["sh", "-c", "node server.js"]

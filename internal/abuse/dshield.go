@@ -154,34 +154,29 @@ func (b *dshieldBackend) Name() string { return "DShield" }
 // IgnoresIPCooldown implements CooldownExempt: DShield takes log lines in batches and has no per-IP rate limit, so the ABUSE_REPORT_INTERVAL cooldown must not delay its credentials.
 func (b *dshieldBackend) IgnoresIPCooldown() bool { return true }
 
-// Sanitize keeps usernames / passwords only if explicitly enabled.
-func (b *dshieldBackend) Sanitize(username, password string) (string, string) {
-	if !b.reportClearUsername {
-		username = ""
-	}
-
-	switch {
-	case password == "":
-	case b.reportHashedPassword:
-		password = sha1Hex(password)[:8]
-	case b.reportClearPassword:
-	default:
-		password = ""
-	}
-
-	return username, password
+// Policy implements Backend: usernames / passwords are kept only if explicitly enabled.
+func (b *dshieldBackend) Policy() CredentialPolicy {
+	return CredentialPolicy{ClearUsername: b.reportClearUsername, ClearPassword: b.reportClearPassword, HashedPassword: b.reportHashedPassword}
 }
 
 // Report queues the collected attempts and submits the batch once it is large enough. The remaining entries are sent by flushLoop.
 func (b *dshieldBackend) Report(rep Report) {
 	entries := make([]dshieldLogEntry, 0, len(rep.Creds))
 	for _, c := range rep.Creds {
+		// A public-key attempt has no password. Sending it would claim that an empty password was tried.
+		if c.KeyAttempt {
+			continue
+		}
 		entries = append(entries, dshieldLogEntry{
 			Timestamp: c.Time.UTC().Format("2006-01-02T15:04:05.000000Z"),
 			SourceIP:  rep.IP,
 			User:      truncateUTF8(c.Username, dshieldMaxFieldLen),
 			Password:  truncateUTF8(c.Password, dshieldMaxFieldLen),
 		})
+	}
+
+	if len(entries) == 0 {
+		return
 	}
 
 	b.mu.Lock()
@@ -224,6 +219,9 @@ func (b *dshieldBackend) stop() {
 		}
 	})
 }
+
+// Flush implements Flusher: it submits everything queued, so nothing is lost on shutdown.
+func (b *dshieldBackend) Flush() { b.flush() }
 
 // flush takes everything queued and submits it. On temporary failure the entries are put back in the queue.
 func (b *dshieldBackend) flush() {

@@ -113,7 +113,7 @@ func TestAbuseIPDB_Sanitize(t *testing.T) {
 				b.reportClearPassword = tc.clearPW
 				b.reportHashedPassword = tc.hashd
 			})
-			u, p := b.Sanitize(tc.inUser, tc.inPW)
+			u, p := b.Policy().Apply(tc.inUser, tc.inPW)
 			if u != tc.wantUser || p != tc.wantPW {
 				t.Errorf("Sanitize(%q,%q) = (%q,%q), want (%q,%q)", tc.inUser, tc.inPW, u, p, tc.wantUser, tc.wantPW)
 			}
@@ -123,7 +123,7 @@ func TestAbuseIPDB_Sanitize(t *testing.T) {
 
 func TestAbuseIPDB_HashedPasswordIsEightHexCharPrefix(t *testing.T) {
 	b := newAbuseIPDBForTest(nil, func(b *abuseIPDBBackend) { b.reportHashedPassword = true })
-	_, p := b.Sanitize("u", "whatever")
+	_, p := b.Policy().Apply("u", "whatever")
 	if len(p) != 8 {
 		t.Fatalf("hash prefix length = %d, want 8", len(p))
 	}
@@ -521,7 +521,7 @@ func TestNewAbuseIPDBFromEnv_HashedOverridesClearPassword(t *testing.T) {
 	if _, ok := abuseIPDBFields["ABUSEIPDB_REPORT_HASHED_PASSWORD"]; ok {
 		t.Errorf("hashed is the default, must not be shown: %v", abuseIPDBFields)
 	}
-	if _, p := b.Sanitize("u", "secret"); p == "secret" {
+	if _, p := b.Policy().Apply("u", "secret"); p == "secret" {
 		t.Error("cleartext password would be transmitted")
 	}
 }

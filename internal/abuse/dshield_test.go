@@ -181,14 +181,14 @@ func TestDShield_Sanitize(t *testing.T) {
 			b := newDShieldForTest("", func(b *dshieldBackend) {
 				b.reportClearUsername, b.reportClearPassword, b.reportHashedPassword = tc.clearUser, tc.clearPW, tc.hashd
 			})
-			u, p := b.Sanitize("root", "hunter2")
+			u, p := b.Policy().Apply("root", "hunter2")
 			if u != tc.wantUser || p != tc.wantPW {
 				t.Errorf("got (%q,%q), want (%q,%q)", u, p, tc.wantUser, tc.wantPW)
 			}
 		})
 	}
 	b := newDShieldForTest("", func(b *dshieldBackend) { b.reportHashedPassword = true })
-	if _, p := b.Sanitize("u", ""); p != "" {
+	if _, p := b.Policy().Apply("u", ""); p != "" {
 		t.Error("an empty password must stay empty, not become a hash")
 	}
 	if b.Name() != "DShield" {
@@ -804,7 +804,7 @@ func TestNewDShieldFromEnv_HashedOverridesClearPassword(t *testing.T) {
 		)
 	}
 
-	if _, p := b.Sanitize("u", "secret"); p == "secret" {
+	if _, p := b.Policy().Apply("u", "secret"); p == "secret" {
 		t.Error("cleartext password would be transmitted")
 	}
 }

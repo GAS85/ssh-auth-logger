@@ -12,9 +12,9 @@ import (
 
 // fakeBackend records the reports it receives.
 type fakeBackend struct {
-	name     string
-	sanitize func(u, p string) (string, string)
-	reports  chan Report
+	name    string
+	policy  CredentialPolicy
+	reports chan Report
 }
 
 func asFields(v any) (map[string]any, bool) {
@@ -29,17 +29,12 @@ func asFields(v any) (map[string]any, bool) {
 }
 
 func newFake(name string) *fakeBackend {
-	return &fakeBackend{name: name, reports: make(chan Report, 64)}
+	return &fakeBackend{name: name, policy: CredentialPolicy{ClearUsername: true, ClearPassword: true}, reports: make(chan Report, 64)}
 }
 
 func (f *fakeBackend) Name() string { return f.name }
 
-func (f *fakeBackend) Sanitize(u, p string) (string, string) {
-	if f.sanitize != nil {
-		return f.sanitize(u, p)
-	}
-	return u, p
-}
+func (f *fakeBackend) Policy() CredentialPolicy { return f.policy }
 
 func (f *fakeBackend) Report(r Report) { f.reports <- r }
 
@@ -188,7 +183,7 @@ func TestRecordFailure_ThresholdOfOne(t *testing.T) {
 	}
 }
 
-func TestRecordFailure_CooldownCollectsCredentialsButDoesNotCount(t *testing.T) {
+func TestRecordFailure_CooldownCountsAttemptsAndReportsWhenItEnds(t *testing.T) {
 	f := newFake("A")
 	m := newTestManager(2, f)
 	ip := "192.0.2.20"
@@ -207,8 +202,8 @@ func TestRecordFailure_CooldownCollectsCredentialsButDoesNotCount(t *testing.T) 
 	f.expectNone(t)
 
 	attempts, _, creds, _ := snapshot(m, ip)
-	if attempts != 0 {
-		t.Errorf("attempts during cooldown = %d, want 0", attempts)
+	if attempts != 5 {
+		t.Errorf("attempts during cooldown = %d, want 5 (counted, not acted on)", attempts)
 	}
 	if len(creds[0]) != 5 {
 		t.Errorf("credentials collected during cooldown = %d, want 5", len(creds[0]))
@@ -219,16 +214,14 @@ func TestRecordFailure_CooldownCollectsCredentialsButDoesNotCount(t *testing.T) 
 	m.ips[ip].lastReported = time.Now().Add(-2 * time.Hour)
 	m.mu.Unlock()
 
-	if m.RecordFailure(ip, "SSH", "after1", "p") {
-		t.Fatal("first failure after cooldown must only count (limit 2)")
-	}
-	if !m.RecordFailure(ip, "SSH", "after2", "p") {
-		t.Fatal("second failure after cooldown should report")
+	// The attempts made during the cooldown already reached the limit, so the first attempt after it reports.
+	if !m.RecordFailure(ip, "SSH", "after1", "p") {
+		t.Fatal("first failure after a busy cooldown should report")
 	}
 
 	r := f.next(t)
-	if len(r.Creds) != 7 {
-		t.Errorf("second report has %d creds, want 5 (cooldown) + 2 = 7", len(r.Creds))
+	if len(r.Creds) != 6 {
+		t.Errorf("second report has %d creds, want 5 (cooldown) + 1 = 6", len(r.Creds))
 	}
 }
 
@@ -461,9 +454,9 @@ func TestRecordFailure_PerBackendSanitizeAndDispatch(t *testing.T) {
 
 	a := newFake("A") // keeps everything
 	b := newFake("B") // never sees passwords
-	b.sanitize = func(u, _ string) (string, string) { return u, "" }
+	b.policy = CredentialPolicy{ClearUsername: true}
 	c := newFake("C") // sees nothing
-	c.sanitize = func(string, string) (string, string) { return "", "" }
+	c.policy = CredentialPolicy{}
 
 	m := newTestManager(2, a, b, c)
 	ip := "192.0.2.40"
@@ -1338,14 +1331,13 @@ func TestCooldownExempt_NotHeldBackByCooldown(t *testing.T) {
 	m.mu.Lock()
 	m.ips[ip].lastReported = time.Now().Add(-2 * time.Hour)
 	m.mu.Unlock()
-	m.RecordFailure(ip, "SSH", "u5", "p")
-	if !m.RecordFailure(ip, "SSH", "u6", "p") {
-		t.Fatal("expected report after cooldown")
+	if !m.RecordFailure(ip, "SSH", "u5", "p") {
+		t.Fatal("expected report after cooldown (u3,u4 were counted during it)")
 	}
-	if r := a.next(t); len(r.Creds) != 4 { // u3,u4 from the cooldown + u5,u6
-		t.Errorf("A report after cooldown: %d creds, want 4", len(r.Creds))
+	if r := a.next(t); len(r.Creds) != 3 { // u3,u4 from the cooldown + u5
+		t.Errorf("A report after cooldown: %d creds, want 3", len(r.Creds))
 	}
-	e.next(t)
+	e.expectNone(t) // E has seen only u5 of its next window
 }
 
 // The scenario from the review: threshold 10, 50 attempts, DShield must see all of them.
