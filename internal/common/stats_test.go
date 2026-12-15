@@ -33,6 +33,8 @@ func TestStats_ShutdownLineContainsAllCounters(t *testing.T) {
 	s.SSHPasswords.Store(11)
 	s.TelnetPasswords.Store(4)
 	s.SSHKeys.Store(3)
+	s.SSHProbes.Store(6)
+	s.TelnetProbes.Store(2)
 	s.DroppedConnections.Store(2)
 	s.OpenSSH.Store(4)
 	s.OpenTelnet.Store(1)
@@ -57,7 +59,8 @@ func TestStats_ShutdownLineContainsAllCounters(t *testing.T) {
 	want := map[string]float64{
 		"connections": 12, "sshConnections": 7, "telnetConnections": 5,
 		"passwordAttempts": 15, "sshPasswordAttempts": 11, "telnetPasswordAttempts": 4,
-		"sshKeyAttempts": 3, "reportsTriggered": 1, "reportsSent": 1,
+		"sshKeyAttempts": 3, "reportsTriggered": 1,
+		"probeAttempts": 8, "sshProbeAttempts": 6, "telnetProbeAttempts": 2, "reportsSent": 1,
 		"uptimeSeconds": 5430, "droppedConnections": 2,
 		"openConnections": 5, "openSshConnections": 4, "openTelnetConnections": 1,
 	}

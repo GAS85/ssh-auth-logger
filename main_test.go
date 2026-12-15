@@ -1909,6 +1909,9 @@ func TestTelnetScan_LevelWithPrivateIPsAsUsual(t *testing.T) {
 	}
 }
 
+// telnetBinaryPassword is a payload seen in the wild: x86-64 machine code.
+const telnetBinaryPassword = "H\xc7\xc0\xf8\xfd#\x01H\x838\x02\x0f\x8e=\x0e"
+
 func TestClassifyTelnetAttempt(t *testing.T) {
 	cases := []struct {
 		user, pass string
@@ -1921,9 +1924,14 @@ func TestClassifyTelnetAttempt(t *testing.T) {
 		{httpProbeUser, "x", "Ports scan detected - HTTP: " + httpProbeUser + "; x", true},
 		{httpsProbeUser, "x", "Ports scan detected - HTTPS", true},
 		{"", "", "Ports scan detected - empty credentials", true},
+		// x86-64 code (mov rax,0x123fdf8; cmp [rax],2; jle ..) sent as password
+		{"root", telnetBinaryPassword, "Ports scan detected - binary data in password (15 bytes): 48c7c0f8fd2301488338020f8e3d0e", true},
+		{"root", "pass\x00word", "Ports scan detected - binary data in password (9 bytes): 70617373007" + "76f7264", true},
+		// A legacy-encoded (GBK) password has no control bytes: a real attempt.
+		{"root", "\xcb\xcd\xdb\xcc", "Telnet login attempt", false},
 	}
 	for _, tc := range cases {
-		msg, scan := classifyTelnetAttempt(tc.user, tc.pass)
+		msg, scan := classifyTelnetAttempt(tc.user, tc.pass, tc.pass)
 		if msg != tc.wantMsg || scan != tc.wantScan {
 			t.Errorf("classifyTelnetAttempt(%q, %q) = (%q, %v), want (%q, %v)", tc.user, tc.pass, msg, scan, tc.wantMsg, tc.wantScan)
 		}
@@ -1940,6 +1948,7 @@ func TestTelnetScan_NotCountedNorReported(t *testing.T) {
 		{"HTTP probe", httpProbeUser, "", false},
 		{"HTTPS probe", httpsProbeUser, "", false},
 		{"empty credentials", "", "", false},
+		{"binary password", "root", telnetBinaryPassword, false},
 		{"real attempt", "admin", "pw", true},
 	}
 	for _, tc := range cases {
@@ -1958,6 +1967,9 @@ func TestTelnetScan_NotCountedNorReported(t *testing.T) {
 			}
 			if got := s.TelnetConnections.Load(); got != 1 {
 				t.Errorf("TelnetConnections = %d, want 1 (probes are still connections)", got)
+			}
+			if got := s.TelnetProbes.Load(); got != 1-wantPw {
+				t.Errorf("TelnetProbes = %d, want %d", got, 1-wantPw)
 			}
 
 			if tc.real {
@@ -2501,16 +2513,19 @@ func TestSSH_NonUTF8PasswordIsEscapedInLog(t *testing.T) {
 	}
 }
 
-func TestSSH_BinaryPasswordIsCountedButNotReported(t *testing.T) {
+func TestSSH_BinaryPasswordIsCountedAsProbeNotReported(t *testing.T) {
 	reports := installReporter(t, 1, nil)
-	before := stats.SSHPasswords.Load()
+	s := freshStats(t)
 
 	addr := startSSHServer(t)
 	dialSSH(addr, sshClientCfg("scanner", ssh.Password(sshBinaryPassword)))
 	time.Sleep(200 * time.Millisecond)
 
-	if got := stats.SSHPasswords.Load() - before; got < 1 {
-		t.Errorf("the attempt must still be counted, SSHPasswords grew by %d", got)
+	if got := s.SSHProbes.Load(); got < 1 {
+		t.Errorf("the attempt must be counted as a probe, SSHProbes = %d", got)
+	}
+	if got := s.SSHPasswords.Load(); got != 0 {
+		t.Errorf("a probe is not a password attempt, SSHPasswords = %d", got)
 	}
 	select {
 	case r := <-reports:
@@ -2544,17 +2559,17 @@ func TestSSH_NonUTF8PasswordWithoutControlBytesIsReportedEscaped(t *testing.T) {
 	}
 }
 
-func TestSSH_BinaryUsernameIsCountedButNotReported(t *testing.T) {
+func TestSSH_BinaryUsernameIsCountedAsProbeNotReported(t *testing.T) {
 	// "\x03\x00\x00\x13" is the TPKT header of an RDP connection request.
 	reports := installReporter(t, 1, nil)
-	before := stats.SSHPasswords.Load()
+	s := freshStats(t)
 
 	addr := startSSHServer(t)
 	dialSSH(addr, sshClientCfg("\x03\x00\x00\x13", ssh.Password("letmein")))
 	time.Sleep(200 * time.Millisecond)
 
-	if stats.SSHPasswords.Load() <= before {
-		t.Error("the attempt must still be counted")
+	if s.SSHProbes.Load() < 1 || s.SSHPasswords.Load() != 0 {
+		t.Errorf("want a probe and no password attempt, got probes=%d passwords=%d", s.SSHProbes.Load(), s.SSHPasswords.Load())
 	}
 	select {
 	case r := <-reports:

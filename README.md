@@ -343,6 +343,9 @@ There is an `/stats` endpoint that can return you data in real time.
   "sshPasswordAttempts": 11,
   "telnetPasswordAttempts": 0,
   "sshKeyAttempts": 0,
+  "probeAttempts": 0,
+  "sshProbeAttempts": 0,
+  "telnetProbeAttempts": 0,
   "reportsTriggered": 1,
   "reportsSent": 5,
   "reportsByBackend": {
