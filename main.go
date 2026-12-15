@@ -286,8 +286,9 @@ func handleTelnetConnection(conn net.Conn) {
 
 	// Port-scan probes (HTTP/HTTPS requests, empty credentials) are not password attempts: they are
 	// neither counted in the statistics nor reported to the abuse backends. Remove trash from the logs.
-	message, isScan := classifyTelnetAttempt(username, loggedPassword.(string))
+	message, isScan := classifyTelnetAttempt(username, password, loggedPassword.(string))
 	if isScan {
+		stats.TelnetProbes.Add(1)
 		delete(fields, "duser")
 		delete(fields, "password")
 	} else {
@@ -310,8 +311,8 @@ func handleTelnetConnection(conn net.Conn) {
 }
 
 // classifyTelnetAttempt returns the log message for a telnet login attempt and whether it is a
-// port-scan probe rather than a real credential attempt.
-func classifyTelnetAttempt(username, loggedPassword string) (message string, scan bool) {
+// port-scan probe rather than a real credential attempt. password is what the client sent, loggedPassword what is written to the log (the same, or base64 of it).
+func classifyTelnetAttempt(username, password, loggedPassword string) (message string, scan bool) {
 	switch {
 	case isHttpProtocolProbe(username):
 		return "Ports scan detected - HTTP: " + username + "; " + loggedPassword, true
@@ -319,6 +320,9 @@ func classifyTelnetAttempt(username, loggedPassword string) (message string, sca
 		return "Ports scan detected - HTTPS", true
 	case isBinaryProbe(username):
 		return fmt.Sprintf("Ports scan detected - binary data (%d bytes): %s", len(username), hexPreview(username)), true
+	case isBinaryProbe(password):
+		// Machine code or other binary data in the password field (exploit / fuzzing payloads).
+		return fmt.Sprintf("Ports scan detected - binary data in password (%d bytes): %s", len(password), hexPreview(password)), true
 	case username == "" && loggedPassword == "":
 		return "Ports scan detected - empty credentials", true
 	}
@@ -591,25 +595,22 @@ func getHostKeySigner(host, keyType string) (ssh.Signer, error) {
 		return nil, errors.New("unsupported host key type")
 	}
 
-	// Store the generated signer.
-	hostKeys.mu.Lock()
+	return hostKeys.store(cacheKey, signer), nil
+}
 
-	// Another connection may have generated the same key while we were doing the expensive key generation.
-	if existing, ok := hostKeys.keys[cacheKey]; ok {
+// store puts a freshly generated signer into the cache and returns the signer to use. Another connection may have generated and stored the same key while this one was doing the expensive key generation: that one wins, so all connections share one signer.
+func (c *hostKeyCache) store(cacheKey string, signer ssh.Signer) ssh.Signer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if existing, ok := c.keys[cacheKey]; ok {
 		existing.lastUsed = time.Now()
-		hostKeys.keys[cacheKey] = existing
-
-		hostKeys.mu.Unlock()
-		return existing.signer, nil
+		c.keys[cacheKey] = existing
+		return existing.signer
 	}
 
-	hostKeys.keys[cacheKey] = cachedHostKey{
-		signer:   signer,
-		lastUsed: time.Now(),
-	}
-	hostKeys.mu.Unlock()
-
-	return signer, nil
+	c.keys[cacheKey] = cachedHostKey{signer: signer, lastUsed: time.Now()}
+	return signer
 }
 
 // generateDeterministicRSAKey builds an RSA key whose primes are taken from r, so the same stream always gives the same key. Only for a honeypot host key: the randomness is a seeded PRNG, never use it for keys that protect anything.
@@ -944,7 +945,13 @@ func makeSSHConfig(conn net.Conn) (ssh.ServerConfig, error) {
 
 			ip, _, err := net.SplitHostPort(conn.RemoteAddr().String())
 
-			stats.SSHPasswords.Add(1)
+			// Binary blobs (exploit / fuzzing payloads in the user or password field) are logged, but they are probes, not password attempts: counted separately and never reported.
+			probe := isBinaryProbe(conn.User()) || isBinaryProbe(string(password))
+			if probe {
+				stats.SSHProbes.Add(1)
+			} else {
+				stats.SSHPasswords.Add(1)
+			}
 			logger.WithFields(logParameters(conn)).
 				WithFields(logrus.Fields{
 					"password":        loggedPassword,
@@ -952,8 +959,8 @@ func makeSSHConfig(conn net.Conn) (ssh.ServerConfig, error) {
 					"server_name":     profile.Name,
 				}).Log(attemptLogLevel(ip), "Request with password")
 
-			// Abuse reporting. Binary blobs (exploit/fuzzing payloads in the user or password field) are logged and counted, but not reported: they are not credentials. Text is escaped like in the log.
-			if err == nil && reportableIP(ip) && !isBinaryProbe(conn.User()) && !isBinaryProbe(string(password)) {
+			// Abuse reporting. Text is escaped like in the log.
+			if err == nil && reportableIP(ip) && !probe {
 				abuseReporter.RecordFailure(
 					ip,
 					"SSH",
@@ -1296,18 +1303,24 @@ func init() {
 	logOut.UseRuntime(logrus.StandardLogger())
 
 	// Configure allowed log fields from environment variable
-	if logsEnv != "" {
-		allowedLogFields = common.ParseAllowedFields(logsEnv)
-		if len(allowedLogFields) == 0 {
-			logrus.Warn("LOG_FILTER has no usable field names; no structured fields will be logged")
-		}
-		logrus.SetFormatter(&common.FilteredJSONFormatter{
-			Allowed: allowedLogFields,
-			Base: &logrus.JSONFormatter{
-				TimestampFormat: time.RFC3339Nano,
-			},
-		})
+	applyLogFilter(logsEnv)
+}
+
+// applyLogFilter restricts the structured log fields to the comma-separated names in filter (LOG_FILTER). An empty filter leaves the logger as it is: everything is logged.
+func applyLogFilter(filter string) {
+	if filter == "" {
+		return
 	}
+	allowedLogFields = common.ParseAllowedFields(filter)
+	if len(allowedLogFields) == 0 {
+		logrus.Warn("LOG_FILTER has no usable field names; no structured fields will be logged")
+	}
+	logrus.SetFormatter(&common.FilteredJSONFormatter{
+		Allowed: allowedLogFields,
+		Base: &logrus.JSONFormatter{
+			TimestampFormat: time.RFC3339Nano,
+		},
+	})
 }
 
 // shortBuild returns the first 8 characters of the build id (a commit hash), or all of it if it is shorter.
@@ -1318,65 +1331,70 @@ func shortBuild(build string) string {
 	return build
 }
 
-func main() {
-	// REST statistics endpoint
-	if statsBind != "" {
-		_, addr, err := common.ServeStats(statsBind, common.StatsHandler(func() common.Snapshot {
-			return stats.Snapshot(appName, abuseReporter, time.Now())
-		}, statsToken))
+// startStatsEndpoint starts the REST statistics endpoint on bind. Nothing is started if bind is empty. It returns the address it listens on.
+func startStatsEndpoint(bind string) (net.Addr, error) {
+	if bind == "" {
+		return nil, nil
+	}
+	_, addr, err := common.ServeStats(bind, common.StatsHandler(func() common.Snapshot {
+		return stats.Snapshot(appName, abuseReporter, time.Now())
+	}, statsToken))
+	if err != nil {
+		return nil, err
+	}
+	logrus.WithField("address", addr.String()).Debug("Statistics endpoint listening on /stats")
+	return addr, nil
+}
+
+// acceptLoop accepts connections until the listener is closed.
+func acceptLoop(name string, socket net.Listener, handle func(net.Conn)) {
+	for {
+		conn, err := socket.Accept()
 		if err != nil {
-			logrus.WithError(err).Fatal("Cannot start statistics endpoint (STATS_BIND)")
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			logrus.WithError(err).Warnf("%s listener accept failed", name)
+			time.Sleep(acceptRetryDelay) // e.g. out of file descriptors: do not spin and flood the log
+			continue
 		}
-		logrus.WithField("address", addr.String()).Debug("Statistics endpoint listening on /stats")
+		handle(conn)
+	}
+}
+
+// run starts the statistics endpoint and the SSH and Telnet listeners, then blocks until a signal arrives on sigs. It logs the run statistics, lets the abuse backends send what they have queued and calls exit(0). An error is returned if a listener cannot be started: the honeypot is useless without its ports. The listeners are closed when run returns.
+func run(sigs <-chan os.Signal, exit func(int)) error {
+	// REST statistics endpoint
+	if _, err := startStatsEndpoint(statsBind); err != nil {
+		return fmt.Errorf("cannot start statistics endpoint (STATS_BIND): %w", err)
 	}
 
-	// SSH listener
-	go func() {
-		socket, err := net.Listen("tcp", sshd_bind)
-		if err != nil {
-			logrus.WithError(err).Fatalf("Cannot listen for SSH on %s", sshd_bind)
-		}
-		// logrus.Infof("SSH listening on %s", sshd_bind)
-		for {
-			conn, err := socket.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				logrus.WithError(err).Warn("SSH listener accept failed")
-				time.Sleep(acceptRetryDelay) // e.g. out of file descriptors: do not spin and flood the log
-				continue
-			}
+	sshSocket, err := net.Listen("tcp", sshd_bind)
+	if err != nil {
+		return fmt.Errorf("cannot listen for SSH on %s: %w", sshd_bind, err)
+	}
+	defer sshSocket.Close()
 
-			serveSSHConn(conn)
-		}
-	}()
+	telnetSocket, err := net.Listen("tcp", telnetBind)
+	if err != nil {
+		return fmt.Errorf("cannot listen for Telnet on %s: %w", telnetBind, err)
+	}
+	defer telnetSocket.Close()
 
-	// Telnet listener
-	go func() {
-		telnetSocket, err := net.Listen("tcp", telnetBind)
-		if err != nil {
-			logrus.WithError(err).Fatalf("Cannot listen for Telnet on %s", telnetBind)
-		}
-		// logrus.Infof("Telnet listening on %s", telnetBind)
-		for {
-			conn, err := telnetSocket.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				logrus.WithError(err).Warn("Telnet listener accept failed")
-				time.Sleep(acceptRetryDelay)
-				continue
-			}
-			go handleTelnetConnection(conn)
-		}
-	}()
+	go acceptLoop("SSH", sshSocket, serveSSHConn)
+	go acceptLoop("Telnet", telnetSocket, func(conn net.Conn) { go handleTelnetConnection(conn) })
 
 	// Block until SIGTERM/SIGINT, then log the run statistics and exit.
 	// Before exiting, backends that batch their reports (OTX) send what they have collected, otherwise it would be lost.
-	common.HandleShutdown(common.NotifyShutdown(), logDest.Startup, appName, stats, abuseReporter, func(code int) {
+	common.HandleShutdown(sigs, logDest.Startup, appName, stats, abuseReporter, func(code int) {
 		abuseReporter.Flush(shutdownFlushTimeout)
-		os.Exit(code)
+		exit(code)
 	})
+	return nil
+}
+
+func main() {
+	if err := run(common.NotifyShutdown(), os.Exit); err != nil {
+		logrus.Fatal(err)
+	}
 }
