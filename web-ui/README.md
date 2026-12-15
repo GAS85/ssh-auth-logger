@@ -35,7 +35,7 @@ services:
     #   context: ./web-ui
     environment:
       # Following are default values
-      # - DASHBOARD_PORT=8081                                   # Port to listen to
+      # - DASHBOARD_PORT=8081                         # Port to listen to
       - DASHBOARD_BIND=0.0.0.0                        # Listen on localhost unless told otherwise. Set it to 0.0.0.0 to enable access from container
       # - MY_LOCATION=CH                              # Your country location Alpha-2
       # - STATS_URL=http://127.0.0.1:8080/stats       # Stats URL of the Honeypot
