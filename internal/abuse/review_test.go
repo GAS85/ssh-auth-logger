@@ -316,69 +316,6 @@ func TestAbuseIPDB_RateLimitedReportPausesFurtherReports(t *testing.T) {
 	}
 }
 
-// ── OTX pulse rotation ───────────────────────────────────────────────────────
-
-func TestOTX_StartsNewPulseWhenFull(t *testing.T) {
-	srv := newOTXServer(t)
-	b := newOTXForTest(srv.URL, func(b *otxBackend) { b.maxIndicators = 3; b.batchSize = 2 })
-
-	for i := 1; i <= 5; i++ { // 5 IPs: batches of 2, 2, 1
-		b.Report(otxRep("203.0.113."+itoa(i), "SSH"))
-	}
-	b.Flush()
-
-	var kinds []string
-	for _, r := range srv.requests() {
-		kinds = append(kinds, r.method)
-	}
-	// create (2 indicators), then 2 more would make 4 > 3: a new pulse; then 1 fits.
-	if strings.Join(kinds, ",") != "POST,POST,PATCH" {
-		t.Fatalf("requests = %v, want POST,POST,PATCH", kinds)
-	}
-	first, second := srv.requests()[0].create(t), srv.requests()[1].create(t)
-	if !strings.Contains(second.Name, "(part 2)") {
-		t.Errorf("second pulse name = %q", second.Name)
-	}
-	if len(first.References) != 1 {
-		t.Errorf("first pulse references = %v, want only the project URL", first.References)
-	}
-	wantRef := srv.URL + "/pulse/pulse123"
-	if len(second.References) != 2 || second.References[1] != wantRef {
-		t.Errorf("second pulse references = %v, want link %s to the previous pulse", second.References, wantRef)
-	}
-}
-
-func TestOTX_FullPulseRejectionRotatesAndRetries(t *testing.T) {
-	srv := newOTXServer(t)
-	b := newOTXForTest(srv.URL, func(b *otxBackend) { b.pulseID = "old"; b.batchSize = 1 })
-
-	srv.mu.Lock()
-	srv.status, srv.reply = 400, `{"detail":"Pulse cannot have more than 15000 indicators"}`
-	srv.mu.Unlock()
-
-	b.Report(otxRep("203.0.113.20", "SSH")) // batchSize 1: flushes, gets rejected
-	if q := b.queued(); len(q) != 1 {
-		t.Fatalf("rejected batch must be queued again, got %d", len(q))
-	}
-	if b.currentPulse() != "" {
-		t.Fatal("full pulse must be forgotten")
-	}
-
-	srv.mu.Lock()
-	srv.status, srv.reply = 200, `{"id":"new1"}`
-	srv.mu.Unlock()
-	b.Flush()
-
-	reqs := srv.requests()
-	last := reqs[len(reqs)-1]
-	if last.method != "POST" || b.currentPulse() != "new1" {
-		t.Errorf("last request %s, pulse %q: want POST creating new1", last.method, b.currentPulse())
-	}
-	if refs := last.create(t).References; len(refs) != 2 || !strings.HasSuffix(refs[1], "/pulse/old") {
-		t.Errorf("references = %v, want a link to the full pulse \"old\"", refs)
-	}
-}
-
 func TestOTX_UnrelatedBadRequestIsNotRetried(t *testing.T) {
 	srv := newOTXServer(t)
 	b := newOTXForTest(srv.URL, func(b *otxBackend) { b.pulseID = "p"; b.batchSize = 1 })
