@@ -24,6 +24,9 @@ type Stats struct {
 	SSHPasswords       atomic.Uint64
 	TelnetPasswords    atomic.Uint64
 	SSHKeys            atomic.Uint64
+	// Probes are port scans and exploit payloads sent to the login prompt (HTTP requests, binary data, empty credentials). They are not password attempts and are never reported.
+	SSHProbes    atomic.Uint64
+	TelnetProbes atomic.Uint64
 
 	// Currently open connections (gauges): incremented when a handler starts, decremented when it returns.
 	OpenSSH    atomic.Int64
@@ -50,6 +53,9 @@ type Snapshot struct {
 	SSHPasswordAttempts    uint64            `json:"sshPasswordAttempts"`
 	TelnetPasswordAttempts uint64            `json:"telnetPasswordAttempts"`
 	SSHKeyAttempts         uint64            `json:"sshKeyAttempts"`
+	ProbeAttempts          uint64            `json:"probeAttempts"`
+	SSHProbeAttempts       uint64            `json:"sshProbeAttempts"`
+	TelnetProbeAttempts    uint64            `json:"telnetProbeAttempts"`
 	ReportsTriggered       uint64            `json:"reportsTriggered"`
 	ReportsSent            uint64            `json:"reportsSent"`
 	ReportsByBackend       map[string]uint64 `json:"reportsByBackend"`
@@ -60,6 +66,7 @@ type Snapshot struct {
 func (s *Stats) Snapshot(product string, mgr *abuse.Manager, now time.Time) Snapshot {
 	ssh, telnet := s.SSHConnections.Load(), s.TelnetConnections.Load()
 	sshPw, telnetPw := s.SSHPasswords.Load(), s.TelnetPasswords.Load()
+	sshProbe, telnetProbe := s.SSHProbes.Load(), s.TelnetProbes.Load()
 	openSSH, openTelnet := s.OpenSSH.Load(), s.OpenTelnet.Load()
 	uptime := now.Sub(s.Started)
 	rep := mgr.Stats()
@@ -80,6 +87,9 @@ func (s *Stats) Snapshot(product string, mgr *abuse.Manager, now time.Time) Snap
 		SSHPasswordAttempts:    sshPw,
 		TelnetPasswordAttempts: telnetPw,
 		SSHKeyAttempts:         s.SSHKeys.Load(),
+		ProbeAttempts:          sshProbe + telnetProbe,
+		SSHProbeAttempts:       sshProbe,
+		TelnetProbeAttempts:    telnetProbe,
 		ReportsTriggered:       rep.ReportsTriggered,
 		ReportsSent:            rep.ReportsSent,
 		ReportsByBackend:       rep.SentByBackend,
