@@ -24,6 +24,8 @@ LABEL maintainer="GAS85 <v4adezwcd@mozmail.com>" \
 WORKDIR /web-ui
 COPY . .
 
+RUN sed -i "s/_VERSION_/$VERSION/g" /web-ui/public/index.html
+
 # Run Tests
 RUN node --test test.js
 
