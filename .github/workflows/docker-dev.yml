@@ -68,6 +68,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ steps.meta.outputs.VERSION }}-webui
+            TAG=${{ steps.meta.outputs.VERSION }}
             VCS_REF=${{ steps.meta.outputs.VCS_REF }}
             BUILD_DATE=${{ steps.meta.outputs.BUILD_DATE }}
           tags: |
