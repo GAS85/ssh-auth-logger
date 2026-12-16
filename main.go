@@ -287,27 +287,68 @@ func handleTelnetConnection(conn net.Conn) {
 	// Port-scan probes (HTTP/HTTPS requests, empty credentials) are not password attempts: they are
 	// neither counted in the statistics nor reported to the abuse backends. Remove trash from the logs.
 	message, isScan := classifyTelnetAttempt(username, password, loggedPassword.(string))
+	reportUser, reportPass := loggableText(username), loggableText(password)
 	if isScan {
 		stats.TelnetProbes.Add(1)
 		delete(fields, "duser")
 		delete(fields, "password")
 	} else {
 		stats.TelnetPasswords.Add(1)
+		// Some bots send their built-in credential list XOR-obfuscated: log what it means next to what was sent.
+		if decUser, decPass, ok := decodeXORCredentials(username, password); ok {
+			fields["duser_decoded"] = decUser
+			if telnetLogClearPassword {
+				fields["password_decoded"] = decPass
+			} else {
+				fields["password_decoded"] = base64.StdEncoding.EncodeToString([]byte(decPass))
+			}
+			message = "Telnet login attempt (XOR-obfuscated credentials)"
+			reportUser, reportPass = decUser, decPass
+		}
 	}
 	logger.WithFields(fields).
 		WithField("destinationServicename", "telnetd").
 		Log(attemptLogLevel(src), message)
 
-	// Abuse reporting (real login attempts only)
+	// Abuse reporting (real login attempts only), with the decoded credentials if there are any: a report full of \xNN escapes is useless.
 	if !isScan {
 		ip, _, err := net.SplitHostPort(conn.RemoteAddr().String())
 		if err == nil && reportableIP(ip) {
-			abuseReporter.RecordFailure(ip, "Telnet", loggableText(username), loggableText(password))
+			abuseReporter.RecordFailure(ip, "Telnet", reportUser, reportPass)
 		}
 	}
 
 	time.Sleep(telnetCloseDelay)
 	limitedConn.Write([]byte("\r\nLogin incorrect\r\n"))
+}
+
+// xorKey is the byte a Mirai-style telnet bot XORs its credential list with. Seen: "admin" sent as \xdf\xda\xd3\xd7\xd0, "root" as \xcc\xd1\xd1\xca.
+const xorKey = 0xBE
+
+// decodeXORCredentials undoes the XOR obfuscation. It is deliberately strict, as a legacy-encoded (GBK) login is a real attempt that must not be rewritten: every byte of every non-empty field has to be >= 0x80 (printable ASCII XOR 0xBE always is) and the result has to be printable ASCII. At least one field must be non-empty.
+// Can be tested locally with:
+//
+//	(printf '\337\332\323\327\320\r\n\337\332\323\327\320\r\n'; sleep 3) | nc localhost 2323
+func decodeXORCredentials(username, password string) (decodedUser, decodedPass string, ok bool) {
+	if username == "" && password == "" {
+		return "", "", false
+	}
+	var out [2]string
+	for i, s := range [2]string{username, password} {
+		b := []byte(s)
+		for j, c := range b {
+			if c < 0x80 {
+				return "", "", false
+			}
+			c ^= xorKey
+			if c < 0x20 || c > 0x7e {
+				return "", "", false
+			}
+			b[j] = c
+		}
+		out[i] = string(b)
+	}
+	return out[0], out[1], true
 }
 
 // classifyTelnetAttempt returns the log message for a telnet login attempt and whether it is a

@@ -49,6 +49,8 @@ before(async () => {
   log += line({ msg: "Abuse: report threshold reached for 91.198.174.192. Report IP.", ip: "91.198.174.192", protocol: "Telnet", attempts: 3, backends: "AbuseIPDB,DShield", destinationServicename: "sshd", time: iso(0.5) });
   log += line({ msg: "Request with password", src: "8.8.8.8", duser: "root", password: "<img src=x onerror=alert(1)>", destinationServicename: "sshd", time: iso(20) });
   log += line({ msg: "Request with key", src: "8.8.8.8", duser: "admin", fingerprint: "SHA256:abc", keytype: "ssh-ed25519", destinationServicename: "sshd", time: iso(20) });
+  // Telnet bot with XOR-obfuscated credentials: the decoded text is logged next to what was sent.
+  log += line({ msg: "Telnet login attempt (XOR-obfuscated credentials)", src: "91.198.174.192", protocol: "telnet", duser: "\\xcc\\xd1\\xd1\\xca", password: "\\xd5\\xd2\\u020f\\x8c\\x8d", duser_decoded: "root", password_decoded: "klv123", destinationServicename: "telnetd", time: iso(19) });
   fs.writeFileSync(logFile, log);
 
   Object.assign(process.env, {
@@ -112,6 +114,31 @@ test("credentials and keys are listed; startup lines are not events with a sourc
   assert.ok(body.attempts.some((a) => a.type === "password" && a.username === "root"));
   assert.ok(body.attempts.some((a) => a.type === "key" && a.fingerprint === "SHA256:abc"));
   assert.ok(body.connections.every((c) => c.src !== "Unknown"));
+});
+
+test("XOR-obfuscated telnet credentials are shown decoded, the raw values stay available", async () => {
+  const { body } = await get("/api/dashboard");
+  const a = body.attempts.find((x) => x.src === "91.198.174.192" && x.type === "password");
+  assert.ok(a, "the attempt is listed");
+  assert.equal(a.username, "root");
+  assert.equal(a.password, "klv123");
+  assert.equal(a.decoded, true);
+  assert.equal(a.usernameRaw, "\\xcc\\xd1\\xd1\\xca");
+  assert.equal(a.passwordRaw, "\\xd5\\xd2\\u020f\\x8c\\x8d");
+
+  // Ordinary attempts carry no raw values.
+  const plain = body.attempts.find((x) => x.type === "password" && x.username === "root" && !x.decoded);
+  assert.ok(plain);
+  assert.equal(plain.decoded, false);
+  assert.equal(plain.usernameRaw, null);
+  assert.equal(plain.passwordRaw, null);
+});
+
+test("key attempts have no password and are not marked as decoded", async () => {
+  const { body } = await get("/api/dashboard");
+  const key = body.attempts.find((x) => x.type === "key");
+  assert.equal(key.password, null);
+  assert.equal(key.decoded, false);
 });
 
 test("only the log tail is read", async () => {

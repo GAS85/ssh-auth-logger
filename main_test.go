@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1850,8 +1851,11 @@ func TestTelnetScan_Classification(t *testing.T) {
 		{"HTTP probe, cleartext password in message", httpProbeUser, "x", true, "Ports scan detected - HTTP: " + httpProbeUser + "; x", false},
 		{"HTTP probe, base64 password in message", httpProbeUser, "x", false, "Ports scan detected - HTTP: " + httpProbeUser + "; eA==", false},
 		{"HTTPS probe", httpsProbeUser, "", true, "Ports scan detected - HTTPS", false},
-		{"GBK encoded login is a real attempt", "\xcc\xd1\xd1\xca", "\xcb\xcd\xdb\xcc", true, "Telnet login attempt", true},
-		{"GBK encoded login, base64 mode", "\xcc\xd1\xd1\xca", "\xcb\xcd", false, "Telnet login attempt", true},
+		{"GBK encoded login is a real attempt", "\xc4\xe3\xba\xc3", "\xc4\xe3", true, "Telnet login attempt", true},
+		{"GBK encoded login, base64 mode", "\xc4\xe3\xba\xc3", "\xc4\xe3", false, "Telnet login attempt", true},
+		// root / user XORed with 0xBE: kept as sent, and decoded next to it
+		{"XOR-obfuscated login", "\xcc\xd1\xd1\xca", "\xcb\xcd\xdb\xcc", true, "Telnet login attempt (XOR-obfuscated credentials)", true},
+		{"XOR-obfuscated login, base64 mode", "\xcc\xd1\xd1\xca", "\xcb\xcd", false, "Telnet login attempt (XOR-obfuscated credentials)", true},
 		{"control characters in both fields", "\x03\x00\x00\x13", "\x00\x01", true, "Ports scan detected - binary data (4 bytes): 03000013", false},
 		{"control character in username", "ad\x00min", "pw", true, "Ports scan detected - binary data (6 bytes): 61640" + "06d696e", false},
 		{"valid UTF-8 text stays a login attempt", "Админ", "pw", true, "Telnet login attempt", true},
@@ -2772,4 +2776,118 @@ func TestTelnet_LogsServerName(t *testing.T) {
 		}
 	}
 	t.Error("no telnet login attempt was logged")
+}
+
+// ── XOR Testing ───────────────────────────────────────────────────────────────
+
+// What a Mirai-style bot sends: its default credentials XORed with 0xBE.
+const (
+	xorAdmin  = "\xdf\xda\xd3\xd7\xd0"
+	xorRoot   = "\xcc\xd1\xd1\xca"
+	xorKlv123 = "\xd5\xd2\xc8\x8f\x8c\x8d"
+	xorTelnet = "\xca\xdb\xd2\xd0\xdb\xca"
+)
+
+func TestDecodeXORCredentials(t *testing.T) {
+	cases := []struct {
+		name       string
+		user, pass string
+		wantUser   string
+		wantPass   string
+		wantOK     bool
+	}{
+		{"admin/admin", xorAdmin, xorAdmin, "admin", "admin", true},
+		{"root/klv123", xorRoot, xorKlv123, "root", "klv123", true},
+		{"root/telnet", xorRoot, xorTelnet, "root", "telnet", true},
+		{"empty password", xorRoot, "", "root", "", true},
+		{"empty username", "", xorAdmin, "", "admin", true},
+
+		{"both empty", "", "", "", "", false},
+		{"plain text is not touched", "root", "toor", "", "", false},
+		{"only one field encoded", xorRoot, "toor", "", "", false},
+		{"GBK login is a real attempt", "\xcc\xd1\xd1\xca\xb0\xa1", "\xcb\xcd\xdb\xcc", "", "", false},
+		{"result with a control character", "\xcc\xd1\xd1\xbe", xorAdmin, "", "", false}, // 0xbe ^ 0xbe = NUL
+		{"result beyond ASCII", "\xcc\xd1\xd1\x3f", xorAdmin, "", "", false},             // 0x3f is below 0x80
+		{"0xff decodes to a letter but is not accepted as part of text", "\xff\xff", "\xff", "AA", "A", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, p, ok := decodeXORCredentials(tc.user, tc.pass)
+			if ok != tc.wantOK || u != tc.wantUser || p != tc.wantPass {
+				t.Errorf("decodeXORCredentials(%q, %q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.user, tc.pass, u, p, ok, tc.wantUser, tc.wantPass, tc.wantOK)
+			}
+		})
+	}
+}
+
+// Every printable ASCII text survives encode -> decode.
+func TestDecodeXORCredentials_RoundTrip(t *testing.T) {
+	var plain []byte
+	for c := byte(0x20); c <= 0x7e; c++ {
+		plain = append(plain, c)
+	}
+	enc := make([]byte, len(plain))
+	for i, c := range plain {
+		enc[i] = c ^ xorKey
+	}
+	u, p, ok := decodeXORCredentials(string(enc), string(enc))
+	if !ok || u != string(plain) || p != string(plain) {
+		t.Errorf("round trip failed: ok=%v %q", ok, u)
+	}
+}
+
+func TestTelnet_XORCredentialsAreLoggedDecoded(t *testing.T) {
+	e := runTelnetAttempt(t, xorRoot, xorKlv123)
+
+	if e.Message != "Telnet login attempt (XOR-obfuscated credentials)" {
+		t.Errorf("message = %q", e.Message)
+	}
+	if e.Data["duser_decoded"] != "root" || e.Data["password_decoded"] != "klv123" {
+		t.Errorf("decoded fields = %v / %v", e.Data["duser_decoded"], e.Data["password_decoded"])
+	}
+	// What was sent stays in the log, escaped.
+	if e.Data["duser"] != `\xcc\xd1\xd1\xca` {
+		t.Errorf("duser = %v, want the raw bytes escaped", e.Data["duser"])
+	}
+}
+
+func TestTelnet_XORCredentialsPasswordIsBase64WhenNotLoggedInClear(t *testing.T) {
+	old := telnetLogClearPassword
+	telnetLogClearPassword = false
+	defer func() { telnetLogClearPassword = old }()
+
+	e := runTelnetAttempt(t, xorRoot, xorTelnet)
+
+	if want := base64.StdEncoding.EncodeToString([]byte("telnet")); e.Data["password_decoded"] != want {
+		t.Errorf("password_decoded = %v, want %s", e.Data["password_decoded"], want)
+	}
+	if e.Data["duser_decoded"] != "root" {
+		t.Errorf("duser_decoded = %v", e.Data["duser_decoded"])
+	}
+}
+
+func TestTelnet_PlainCredentialsHaveNoDecodedFields(t *testing.T) {
+	e := runTelnetAttempt(t, "admin", "pw")
+
+	if _, ok := e.Data["duser_decoded"]; ok {
+		t.Error("duser_decoded must only appear for obfuscated credentials")
+	}
+	if _, ok := e.Data["password_decoded"]; ok {
+		t.Error("password_decoded must only appear for obfuscated credentials")
+	}
+	if e.Message != "Telnet login attempt" {
+		t.Errorf("message = %q", e.Message)
+	}
+}
+
+func TestTelnet_XORCredentialsAreReportedDecoded(t *testing.T) {
+	reports := installReporter(t, 1, nil)
+
+	doTelnetLogin(t, startTelnetServer(t), xorRoot, xorKlv123)
+
+	r := waitReport(t, reports)
+	if len(r.Creds) != 1 || r.Creds[0].Username != "root" || r.Creds[0].Password != "klv123" {
+		t.Errorf("creds = %+v, want root / klv123", r.Creds)
+	}
 }

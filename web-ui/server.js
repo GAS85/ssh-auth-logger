@@ -348,16 +348,28 @@ async function buildDashboard() {
     type: e.type,
   }));
 
-  const attempts = credentials.map((e) => ({
-    time: e.time,
-    src: e.src || "Unknown",
-    protocol: e.protocol,
-    type: e.type,
-    username: e.duser || "(empty)",
-    password: e.type === "password" ? e.password || "(empty)" : null,
-    fingerprint: e.fingerprint || null,
-    keytype: e.keytype || null,
-  }));
+  // Bots that send their credential list XOR-obfuscated (Mirai style) are logged with the decoded text in duser_decoded / password_decoded. The decoded values are what the page shows as username and password; what was actually sent stays available as usernameRaw / passwordRaw, with decoded: true.
+  const attempts = credentials.map((e) => {
+    const decoded = e.duser_decoded !== undefined || e.password_decoded !== undefined;
+    const username = (decoded ? e.duser_decoded : e.duser) || "(empty)";
+    const password =
+      e.type !== "password"
+        ? null
+        : (decoded ? e.password_decoded : e.password) || "(empty)";
+    return {
+      time: e.time,
+      src: e.src || "Unknown",
+      protocol: e.protocol,
+      type: e.type,
+      username,
+      password,
+      decoded,
+      usernameRaw: decoded ? e.duser || "(empty)" : null,
+      passwordRaw: decoded && e.type === "password" ? e.password || "(empty)" : null,
+      fingerprint: e.fingerprint || null,
+      keytype: e.keytype || null,
+    };
+  });
 
   // Oldest event that was read. If the log was cut at the start, buckets before that point only have part of their events.
   const oldest = events.reduce((m, e) => {
