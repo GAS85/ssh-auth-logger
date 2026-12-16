@@ -1,4 +1,4 @@
-name: Build and Push Docker Image on Tag
+name: Build and Push dev Docker Image
 
 on:
   push:

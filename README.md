@@ -125,15 +125,17 @@ You can enable plain passwords reporting via `ABUSEIPDB_REPORT_CLEAR_PASSWORD`, 
 ```shell
 go install github.com/GAS85/ssh-auth-logger:latest
 export SSHD_BIND=:2222
+export TELNET_BIND=:2323
 ~/go/bin/ssh-auth-logger
 ```
 
 ## Note
 
-To bind to port 22 directly:
+To bind to port 22,23 directly:
 
 ```shell
 export SSHD_BIND=:22
+export TELNET_BIND=:23
 sudo setcap cap_net_bind_service=+ep ~/go/bin/ssh-auth-logger
 ```
 
@@ -503,6 +505,9 @@ You can parse logs file with following script `ssh-auth.logger.cacti.sh`:
 ```bash
 #!/bin/bash
 
+# By Georgiy Sitnikov https://github.com/GAS85
+# License: MIT
+
 # Configuration
 LOG_FILE="/var/docker/ssh-auth-logger/log/ssh-auth-logger.log"
 
@@ -566,15 +571,15 @@ To setup Alerting in dozzle, please create a new Alert with following settings:
 
 1. Alert type - Log Alert.
 2. Containers - `name contains "ssh-auth-logger"` or whatever name you choice for the service.
-3. Log condition - `level == "error" || level == "warn"`.
+3. Log condition:
+```shell
+(level == "error" && message.msg matches "Request with (password|key)|Telnet login attempt") || (level == "warn" && message.msg matches "(SSH|Telnet) connection")
+```
 4. Setup your [destination](https://dozzle.dev/guide/alerts-and-webhooks#setting-up-a-destination) and Alert name.
 5. Save it.
 
-> [!NOTE]
-> You will also receive notification on connections error to 3rd party services, e.g. IP reputation check by abuseipdp.
-
 ### Dozzle Alert example
 
-![Dozzle Alert example](https://github.com/user-attachments/assets/c123fac6-edd2-4026-84c6-bf5d53089d4b)
+![Dozzle Alert example](https://github.com/user-attachments/assets/fc36d27b-1052-4f5c-9359-b4c2e60da038)
 
 Now if you keep `LOG_PRIVATE_IPS_AS_USUAL=false` in case connections or password guessing attempts from IP address in private network you will get an alert notification.
